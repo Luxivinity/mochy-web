@@ -5,6 +5,7 @@ pub mod library;
 pub mod link;
 pub mod local;
 pub mod lyrics;
+pub mod mcp;
 pub mod modules;
 pub mod palette;
 pub mod profiles;

@@ -250,6 +250,58 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+// reads every stored or deflate-compressed file out of a zip via its central directory, bounded against zip bombs
+pub fn zip_entries(zip: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+    const MAX_ENTRIES: usize = 4096;
+    const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+    let u16_at = |at: usize| zip.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
+    let u32_at = |at: usize| zip.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let end = (zip.len().saturating_sub(22 + 65_535)..=zip.len().checked_sub(22)?).rev().find(|&at| u32_at(at) == Some(0x0605_4b50))?;
+    let count = u16_at(end + 10)?;
+    if count > MAX_ENTRIES {
+        return None;
+    }
+    let mut at = u32_at(end + 16)?;
+    let mut out = Vec::with_capacity(count.min(64));
+    let mut total = 0usize;
+    for _ in 0..count {
+        if u32_at(at)? != 0x0201_4b50 {
+            return None;
+        }
+        let method = u16_at(at + 10)?;
+        let packed = u32_at(at + 20)?;
+        let name_len = u16_at(at + 28)?;
+        let extra_len = u16_at(at + 30)?;
+        let comment_len = u16_at(at + 32)?;
+        let local = u32_at(at + 42)?;
+        let name_bytes = zip.get(at + 46..at + 46 + name_len)?;
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        if !name.ends_with('/') {
+            let start = local + 30 + u16_at(local + 26)? + u16_at(local + 28)?;
+            let data = zip.get(start..start + packed)?;
+            let decoded = match method {
+                0 => Some(data.to_vec()),
+                8 => {
+                    let mut buf = Vec::new();
+                    let limit = (MAX_TOTAL_BYTES.saturating_sub(total) + 1) as u64;
+                    flate2::read::DeflateDecoder::new(data).take(limit).read_to_end(&mut buf).ok()?;
+                    (buf.len() + total <= MAX_TOTAL_BYTES).then_some(buf)
+                }
+                _ => None,
+            };
+            if let Some(bytes) = decoded {
+                total = total.saturating_add(bytes.len());
+                if total > MAX_TOTAL_BYTES {
+                    return None;
+                }
+                out.push((name, bytes));
+            }
+        }
+        at += 46 + name_len + extra_len + comment_len;
+    }
+    Some(out)
+}
+
 // one file out of a zip, read through its central directory so sizes a streaming writer left out of the local headers don't matter
 pub fn zip_entry(zip: &[u8], wanted: &str) -> Option<Vec<u8>> {
     let u16_at = |at: usize| zip.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);

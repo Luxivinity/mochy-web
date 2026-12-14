@@ -26,11 +26,18 @@ pub struct LyricsParser;
 impl LyricsParser {
     pub fn parse(raw: &str, provider: LyricsProvider) -> Option<Lyrics> {
         let text = Self::cleaned(raw);
-        let rows: Vec<String> = text
-            .lines()
-            .map(|r| r.trim().to_string())
-            .filter(|r| !r.is_empty() && !r.starts_with("[offset:"))
-            .collect();
+        let mut lrc_offset_secs = 0.0f64;
+        let mut rows = Vec::new();
+        for line in text.lines().map(str::trim).filter(|r| !r.is_empty()) {
+            if let Some(rest) = line.strip_prefix("[offset:").and_then(|s| s.strip_suffix(']')) {
+                if let Ok(ms) = rest.trim().parse::<f64>() {
+                    // standard LRC: positive [offset:+ms] shifts timestamps earlier
+                    lrc_offset_secs = ms / 1000.0;
+                }
+                continue;
+            }
+            rows.push(line.to_string());
+        }
         if rows.is_empty() {
             return None;
         }
@@ -41,11 +48,20 @@ impl LyricsParser {
                 && Self::first_inline_stamp(row).is_some()
         });
 
-        let raws = if is_enhanced {
+        let mut raws = if is_enhanced {
             Self::parse_enhanced(&rows)
         } else {
             Self::parse_standard(&rows)
         };
+        if lrc_offset_secs.abs() > 1e-6 {
+            for r in &mut raws {
+                r.time = (r.time - lrc_offset_secs).max(0.0);
+                for p in &mut r.pieces {
+                    p.start = (p.start - lrc_offset_secs).max(0.0);
+                    p.end = (p.end - lrc_offset_secs).max(p.start);
+                }
+            }
+        }
 
         let timed: Vec<&RawLine> = raws
             .iter()
@@ -633,5 +649,23 @@ impl LyricsParser {
             }
         }
         text.replace("\r\n", "\n").replace('\r', "\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_lrc_offset_tag_and_clamps_to_zero() {
+        let raw = "[offset:+500]\n[00:00.20]Intro\n[00:02.50]Verse\n";
+        let parsed = LyricsParser::parse(raw, LyricsProvider::LrcLib).expect("parsed lrc");
+        assert_eq!(parsed.lines.len(), 2);
+        assert!((parsed.lines[0].time - 0.0).abs() < 1e-6);
+        assert!((parsed.lines[1].time - 2.0).abs() < 1e-6);
+
+        let delayed = "[offset:-750]\n[00:01.00]Line\n";
+        let parsed = LyricsParser::parse(delayed, LyricsProvider::LrcLib).expect("parsed delayed lrc");
+        assert!((parsed.lines[0].time - 1.75).abs() < 1e-6);
     }
 }

@@ -24,6 +24,33 @@ pub struct Peer {
     pub kind: String,
 }
 
+pub(crate) fn is_cgnat_ipv4(a: Ipv4Addr) -> bool {
+    let octets = a.octets();
+    octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
+}
+
+pub(crate) fn rank_ipv4(a: Ipv4Addr) -> Option<(u8, Ipv4Addr)> {
+    if a.is_loopback() || a.is_link_local() || a.is_unspecified() || a.is_multicast() {
+        return None;
+    }
+    let octets = a.octets();
+    let rank = if octets[0] == 192 && octets[1] == 168 {
+        0
+    } else if a.is_private() {
+        1
+    } else if !is_cgnat_ipv4(a) {
+        2
+    } else {
+        3
+    };
+    Some((rank, a))
+}
+
+// ranks resolved LAN IPv4 addresses so real Wi-Fi / Ethernet beats VPN / CGNAT (like Tailscale 100.64/10)
+pub fn pick_best_ipv4(addrs: impl IntoIterator<Item = Ipv4Addr>) -> Option<Ipv4Addr> {
+    addrs.into_iter().filter_map(rank_ipv4).min().map(|(_, a)| a)
+}
+
 pub struct Mdns {
     daemon: Option<ServiceDaemon>,
     // fullname -> peer, per service type
@@ -48,12 +75,7 @@ impl Mdns {
                 while let Ok(event) = receiver.recv() {
                     let changed = match event {
                         ServiceEvent::ServiceResolved(info) => {
-                            let host = info
-                                .get_addresses_v4()
-                                .into_iter()
-                                .filter(|a: &Ipv4Addr| !a.is_loopback() && !a.is_link_local())
-                                .min()
-                                .map(|a| a.to_string());
+                            let host = pick_best_ipv4(info.get_addresses_v4()).map(|a| a.to_string());
                             let id = info.get_property_val_str(ATTR_ID).map(str::to_string);
                             match (host, id) {
                                 (Some(host), Some(id)) => {
@@ -98,16 +120,17 @@ impl Mdns {
         self.peers(service).into_iter().find(|p| p.id == id)
     }
 
-    // puts this computer on the wi-fi under a service type until withdraw is called
-    pub fn advertise(&self, service: &str, instance: &str, host_label: &str, port: u16, attrs: &[(&str, &str)]) {
+    // puts this computer on the wi-fi under a service type until withdraw is called; passing explicit LAN IPs avoids advertising VPN/Tailscale interfaces
+    pub fn advertise(&self, service: &str, instance: &str, host_label: &str, port: u16, addrs: &[Ipv4Addr], attrs: &[(&str, &str)]) {
         let Some(daemon) = &self.daemon else { return };
         self.withdraw(service);
         let props: HashMap<String, String> = attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         let host = format!("{}.local.", host_label);
         let instance: String = instance.chars().take(60).collect();
-        match ServiceInfo::new(service, &instance, &host, "", port, props) {
+        let ip_list: String = addrs.iter().map(Ipv4Addr::to_string).collect::<Vec<_>>().join(",");
+        match ServiceInfo::new(service, &instance, &host, ip_list.as_str(), port, props) {
             Ok(info) => {
-                let info = info.enable_addr_auto();
+                let info = if addrs.is_empty() { info.enable_addr_auto() } else { info };
                 let fullname = info.get_fullname().to_string();
                 if daemon.register(info).is_ok() {
                     self.adverts.lock().unwrap().insert(service.to_string(), fullname);
@@ -130,5 +153,31 @@ impl Drop for Mdns {
         if let Some(daemon) = &self.daemon {
             let _ = daemon.shutdown();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_best_ipv4_prefers_rfc1918_over_cgnat_and_skips_loopback() {
+        let addrs = [
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(169, 254, 12, 34),
+            Ipv4Addr::new(100, 74, 68, 119),
+            Ipv4Addr::new(10, 106, 52, 188),
+        ];
+        assert_eq!(pick_best_ipv4(addrs), Some(Ipv4Addr::new(10, 106, 52, 188)));
+
+        let home_and_work = [
+            Ipv4Addr::new(100, 74, 68, 119),
+            Ipv4Addr::new(10, 0, 0, 5),
+            Ipv4Addr::new(192, 168, 1, 42),
+        ];
+        assert_eq!(pick_best_ipv4(home_and_work), Some(Ipv4Addr::new(192, 168, 1, 42)));
+
+        let only_cgnat = [Ipv4Addr::new(100, 74, 68, 119)];
+        assert_eq!(pick_best_ipv4(only_cgnat), Some(Ipv4Addr::new(100, 74, 68, 119)));
     }
 }

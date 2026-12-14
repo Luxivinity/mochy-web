@@ -46,6 +46,22 @@ pub struct LocalPlaylist {
 pub struct PlayEvent {
     pub song_id: String,
     pub played_at: i64,
+    // how long it was really heard, from this computer's own listen or the device's playTime, 0 when nobody said
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub play_time: i64,
+}
+
+fn is_zero(v: &i64) -> bool {
+    *v == 0
+}
+
+// the song playing right now and how much of it was heard, written down as it goes so quitting or a crash doesn't lose it before the next song starts
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingListen {
+    pub song: SongItem,
+    pub started_at: i64,
+    pub listened_ms: i64,
 }
 
 // a song dropped in its first seconds, so it and an artist skipped again and again stay out of recommendations for a while (ListeningSignals.kt)
@@ -88,6 +104,21 @@ pub struct MirroredPlaylist {
     pub device_name: String,
     pub name: String,
     pub song_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+// one playlist received from a paired device or backup, carrying its cover choice or raw cover bytes
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemotePlaylist {
+    pub id: String,
+    pub name: String,
+    pub song_ids: Vec<String>,
+    pub cover: Option<String>,
+    pub description: Option<String>,
+    pub cover_bytes: Option<Vec<u8>>,
 }
 
 // what a paired device's library said at the last sync, in this app's own terms
@@ -96,15 +127,19 @@ pub struct RemoteLibrary {
     pub songs: HashMap<String, SongItem>,
     pub liked: Vec<(String, i64)>,
     pub known: HashSet<String>,
-    pub playlists: Vec<(String, String, Vec<String>)>,
-    pub events: Vec<(String, i64)>,
+    pub playlists: Vec<RemotePlaylist>,
+    // song, when it was played (utc) and how long it was heard
+    pub events: Vec<(String, i64, i64)>,
+    // the newest play's time as the device itself wrote it, for asking only for what came after next time
+    pub events_mark: Option<i64>,
 }
 
 // what another device pushed here, the songs it talks about, its plays and what it liked or unliked
 #[derive(Clone, Debug, Default)]
 pub struct IncomingChanges {
     pub songs: Vec<SongItem>,
-    pub plays: Vec<(String, i64)>,
+    // song, when (utc) and how long it was heard
+    pub plays: Vec<(String, i64, i64)>,
     pub liked: Vec<String>,
     pub unliked: Vec<String>,
 }
@@ -187,6 +222,9 @@ pub struct AppSettings {
     pub lyrics_glow: bool,
     pub animated_backgrounds: bool,
     pub lyrics_size: f64,
+    // default lyrics timing offset in milliseconds, positive advances lyrics earlier
+    #[serde(default)]
+    pub lyrics_offset_ms: i32,
     pub lyrics_position: String,
     pub lyrics_open: bool,
     pub player_volume: f64,
@@ -197,6 +235,9 @@ pub struct AppSettings {
     // folders whose songs play here and stream to paired devices (flac included)
     #[serde(default = "default_shared_folders")]
     pub shared_folders: Vec<String>,
+    // individual audio files imported in-place without copying, played straight from disk
+    #[serde(default)]
+    pub local_files: Vec<String>,
     #[serde(default = "default_true")]
     pub share_local_files: bool,
     // the name paired devices see, and empty means the computer's own name
@@ -221,6 +262,7 @@ impl Default for AppSettings {
             lyrics_glow: true,
             animated_backgrounds: true,
             lyrics_size: 1.0,
+            lyrics_offset_ms: 0,
             lyrics_position: "left".to_string(),
             lyrics_open: false,
             player_volume: 1.0,
@@ -232,6 +274,7 @@ impl Default for AppSettings {
                 .collect(),
             lyrics_providers_disabled: Vec::new(),
             shared_folders: default_shared_folders(),
+            local_files: Vec::new(),
             share_local_files: true,
             device_name: String::new(),
             hero_auto_turn: true,
@@ -309,8 +352,14 @@ struct StoreData {
     journal_seq: u64,
     #[serde(default)]
     mirrored: Vec<MirroredPlaylist>,
+    // ids of mirrored playlists the listener put in their own playlists, kept apart since every sync replaces the mirrors
+    #[serde(default)]
+    shown_mirrored: Vec<String>,
     #[serde(default)]
     skips: Vec<Skip>,
+    // per-song lyrics timing offsets in milliseconds, positive advances lyrics earlier
+    #[serde(default)]
+    lyrics_offsets: HashMap<String, i32>,
     // keeps top-level fields from other builds intact when saving the shared file
     #[serde(flatten)]
     extra: HashMap<String, serde_json::Value>,
@@ -335,6 +384,9 @@ pub struct PlaylistSummary {
     pub device_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
+    // a device's playlist the listener chose to see among their own playlists and in the sidebar
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_my_playlists: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -349,6 +401,8 @@ pub struct LibrarySnapshot {
     pub gacha_pool: Vec<SongItem>,
     pub recap: MonthRecap,
     pub device_playlists: Vec<PlaylistSummary>,
+    #[serde(default)]
+    pub lyrics_offsets: HashMap<String, i32>,
 }
 
 pub struct Library {
@@ -399,6 +453,27 @@ impl Library {
     // where picked playlist cover pictures are stored on disk
     pub fn covers_dir(&self) -> PathBuf {
         self.data_dir().join("playlist_covers")
+    }
+
+    // where synced covers for paired-device playlists are cached on disk
+    pub fn mirrored_covers_dir(&self) -> PathBuf {
+        self.data_dir().join("mirrored_covers")
+    }
+
+    // raw bytes and mime for a local playlist's custom picture cover, for LAN and cloud sync
+    pub async fn playlist_cover_bytes(&self, id: &str) -> Option<(Vec<u8>, &'static str)> {
+        let cover = self.data.read().await.playlists.iter().find(|p| p.id == id)?.cover.clone()?;
+        let path = Path::new(&cover);
+        if !path.is_absolute() || !path.is_file() {
+            return None;
+        }
+        let bytes = fs::read(path).ok()?;
+        let mime = match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+            Some("png") => "image/png",
+            Some("webp") => "image/webp",
+            _ => "image/jpeg",
+        };
+        Some((bytes, mime))
     }
 
     fn remove_managed_cover(&self, cover: Option<&str>) {
@@ -492,26 +567,64 @@ impl Library {
         is_liked
     }
 
-    pub async fn record_play(&self, song: SongItem) {
+    // at is when it started, the same moment record_listen later sends to the devices, so a play that comes back from one is known as this one
+    pub async fn record_play(&self, song: SongItem, at: i64) {
         let mut store = self.data.write().await;
-        let now = Self::now_ms();
         let entry = Self::upsert_song(&mut store, &song);
-        entry.last_played_at = Some(now);
+        entry.last_played_at = Some(at);
         entry.play_count += 1;
         store.events.push(PlayEvent {
             song_id: song.id,
-            played_at: now,
+            played_at: at,
+            play_time: 0,
         });
         self.save(&store).await;
     }
 
+    fn pending_path(&self) -> PathBuf {
+        self.data_dir().join("PendingListen.json")
+    }
+
+    fn read_pending(&self) -> Option<PendingListen> {
+        fs::read(self.pending_path()).ok().and_then(|b| serde_json::from_slice(&b).ok())
+    }
+
+    // the song still playing, saved every so often so its listen survives the app closing mid song
+    pub fn checkpoint_listen(&self, pending: &PendingListen) {
+        let path = self.pending_path();
+        if let Ok(json) = serde_json::to_vec(pending) {
+            let tmp = path.with_extension("json.tmp");
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    // a song the app closed in the middle of last time, counted now as the listen it was
+    pub async fn finish_pending_listen(&self) {
+        let pending = self.read_pending();
+        let _ = fs::remove_file(self.pending_path());
+        if let Some(p) = pending {
+            self.record_listen(p.song, p.started_at, p.listened_ms).await;
+        }
+    }
+
     // a play that's over, how long it was really heard, which is what the other devices count towards their stats
     pub async fn record_listen(&self, song: SongItem, started_at: i64, listened_ms: i64) {
+        // this listen is over, so what was saved of it while it played isn't needed any more
+        if self.read_pending().is_some_and(|p| p.started_at == started_at && p.song.id == song.id) {
+            let _ = fs::remove_file(self.pending_path());
+        }
         let skipped = is_skip(&song, listened_ms);
         if listened_ms < 5_000 && !skipped {
             return;
         }
         let mut store = self.data.write().await;
+        // the play it started with; one that already has its time was counted by an earlier call (a checkpoint racing the song's end)
+        let event = store.events.iter().rposition(|e| e.song_id == song.id && e.played_at == started_at);
+        if event.is_some_and(|i| store.events[i].play_time > 0) {
+            return;
+        }
         if skipped {
             let artists = song.artists.iter().map(|a| a.name.clone()).collect();
             store.skips.push(Skip { song_id: song.id.clone(), artists, at: Self::now_ms() });
@@ -521,6 +634,9 @@ impl Library {
             }
         }
         if listened_ms >= 5_000 {
+            if let Some(i) = event {
+                store.events[i].play_time = listened_ms;
+            }
             let entry = Self::upsert_song(&mut store, &song);
             entry.listened_ms += listened_ms;
             if Self::journaled(&song) {
@@ -637,10 +753,10 @@ impl Library {
         let now = Self::now_ms();
         let mut referenced: HashSet<String> = HashSet::new();
         referenced.extend(remote.liked.iter().map(|(id, _)| id.clone()));
-        for (_, _, ids) in &remote.playlists {
-            referenced.extend(ids.iter().cloned());
+        for p in &remote.playlists {
+            referenced.extend(p.song_ids.iter().cloned());
         }
-        referenced.extend(remote.events.iter().map(|(id, _)| id.clone()));
+        referenced.extend(remote.events.iter().map(|(id, _, _)| id.clone()));
         for id in &referenced {
             if let Some(song) = remote.songs.get(id) {
                 Self::upsert_song(&mut store, song);
@@ -669,26 +785,60 @@ impl Library {
             }
         }
 
+        let old_covers: Vec<String> = store
+            .mirrored
+            .iter()
+            .filter(|p| p.device_id == device_id)
+            .filter_map(|p| p.cover.clone())
+            .collect();
         store.mirrored.retain(|p| p.device_id != device_id);
-        for (pid, name, ids) in remote.playlists {
-            let ids: Vec<String> = ids.into_iter().filter(|id| store.songs.contains_key(id)).collect();
+        let mdir = self.mirrored_covers_dir();
+        let mut kept_covers: HashSet<String> = HashSet::new();
+        for p in remote.playlists {
+            let ids: Vec<String> = p.song_ids.into_iter().filter(|id| store.songs.contains_key(id)).collect();
             if ids.is_empty() {
                 continue;
             }
+            let cover = if let Some(bytes) = p.cover_bytes.filter(|b| !b.is_empty()) {
+                let _ = fs::create_dir_all(&mdir);
+                let safe_dev: String = device_id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                let safe_pid: String = p.id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                let ext = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) { "png" } else if bytes.starts_with(b"RIFF") { "webp" } else { "jpg" };
+                let dest = mdir.join(format!("{safe_dev}.{safe_pid}.{ext}"));
+                if fs::write(&dest, &bytes).is_ok() {
+                    let s = dest.to_string_lossy().into_owned();
+                    kept_covers.insert(s.clone());
+                    Some(s)
+                } else {
+                    p.cover
+                }
+            } else {
+                if let Some(c) = &p.cover {
+                    kept_covers.insert(c.clone());
+                }
+                p.cover
+            };
             store.mirrored.push(MirroredPlaylist {
-                id: format!("link:{}:{}", device_id, pid),
+                id: format!("link:{}:{}", device_id, p.id),
                 device_id: device_id.to_string(),
                 device_name: device_name.to_string(),
-                name,
+                name: p.name,
                 song_ids: ids,
+                cover,
+                description: p.description,
             });
+        }
+        for old in old_covers {
+            if !kept_covers.contains(&old) && Path::new(&old).starts_with(&mdir) {
+                let _ = fs::remove_file(&old);
+            }
         }
 
         let mut have: HashSet<(String, i64)> = store.events.iter().map(|e| (e.song_id.clone(), e.played_at)).collect();
         let mut added = Vec::new();
-        for (id, at) in remote.events {
+        for (id, at, play_time) in remote.events {
             if store.songs.contains_key(&id) && have.insert((id.clone(), at)) {
-                added.push(PlayEvent { song_id: id, played_at: at });
+                added.push(PlayEvent { song_id: id, played_at: at, play_time });
             }
         }
         for ev in &added {
@@ -702,6 +852,10 @@ impl Library {
         changed += added.len();
         store.events.extend(added);
         store.events.sort_by_key(|e| e.played_at);
+        if store.events.len() > MAX_EVENTS {
+            let drop = store.events.len() - MAX_EVENTS;
+            store.events.drain(..drop);
+        }
         self.save(&store).await;
         changed
     }
@@ -726,7 +880,7 @@ impl Library {
             }
         }
         let mut have: HashSet<(String, i64)> = store.events.iter().map(|e| (e.song_id.clone(), e.played_at)).collect();
-        for (id, at) in changes.plays {
+        for (id, at, play_time) in changes.plays {
             if !store.songs.contains_key(&id) || !have.insert((id.clone(), at)) {
                 continue;
             }
@@ -736,8 +890,9 @@ impl Library {
                     entry.last_played_at = Some(at);
                 }
             }
-            store.events.push(PlayEvent { song_id: id, played_at: at });
+            store.events.push(PlayEvent { song_id: id, played_at: at, play_time });
         }
+        store.events.sort_by_key(|e| e.played_at);
         self.save(&store).await;
     }
 
@@ -761,7 +916,18 @@ impl Library {
             .iter()
             .map(|p| {
                 ids.extend(p.song_ids.iter().map(|s| s.as_str()));
-                serde_json::json!({ "id": p.id, "name": p.name, "songIds": p.song_ids })
+                let mut obj = serde_json::json!({ "id": p.id, "name": p.name, "songIds": p.song_ids });
+                if let Some(desc) = &p.description {
+                    obj["description"] = serde_json::json!(desc);
+                }
+                if let Some(cover) = &p.cover {
+                    if let Some(data_uri) = cover_as_data_uri(cover) {
+                        obj["cover"] = serde_json::json!(data_uri);
+                    } else {
+                        obj["cover"] = serde_json::json!(cover);
+                    }
+                }
+                obj
             })
             .collect();
         let events: Vec<serde_json::Value> = store
@@ -770,7 +936,7 @@ impl Library {
             .filter(|e| e.played_at >= since)
             .map(|e| {
                 ids.insert(e.song_id.as_str());
-                serde_json::json!({ "songId": e.song_id, "at": e.played_at })
+                serde_json::json!({ "songId": e.song_id, "at": e.played_at, "playTime": e.play_time })
             })
             .collect();
         let songs: Vec<&SongItem> = ids
@@ -784,8 +950,32 @@ impl Library {
 
     pub async fn forget_device(&self, device_id: &str) {
         let mut store = self.data.write().await;
+        let mdir = self.mirrored_covers_dir();
+        for p in store.mirrored.iter().filter(|p| p.device_id == device_id) {
+            if let Some(c) = &p.cover {
+                if Path::new(c).starts_with(&mdir) {
+                    let _ = fs::remove_file(c);
+                }
+            }
+        }
         store.mirrored.retain(|p| p.device_id != device_id);
+        let prefix = format!("link:{device_id}:");
+        store.shown_mirrored.retain(|id| !id.starts_with(&prefix));
         self.save(&store).await;
+    }
+
+    // puts a device's playlist among the listener's own playlists, or takes it back out; true when it's now shown
+    pub async fn toggle_in_my_playlists(&self, id: &str) -> bool {
+        let mut store = self.data.write().await;
+        let shown = if let Some(at) = store.shown_mirrored.iter().position(|s| s == id) {
+            store.shown_mirrored.remove(at);
+            false
+        } else {
+            store.shown_mirrored.push(id.to_string());
+            true
+        };
+        self.save(&store).await;
+        shown
     }
 
     // the id is picked before the playlist exists, so a generated cover previewed while it's being made looks the same once it's saved
@@ -927,11 +1117,39 @@ impl Library {
 
     pub async fn export_json(&self) -> Result<String, String> {
         let store = self.data.read().await;
-        serde_json::to_string_pretty(&*store).map_err(|e| e.to_string())
+        let mut value = serde_json::to_value(&*store).map_err(|e| e.to_string())?;
+        // embed custom playlist cover files as base64 so backups carry covers across machines
+        let mut cover_map = serde_json::Map::new();
+        for p in &store.playlists {
+            if let Some(uri) = p.cover.as_deref().and_then(cover_as_data_uri) {
+                cover_map.insert(p.id.clone(), serde_json::Value::String(uri));
+            }
+        }
+        if !cover_map.is_empty() {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("playlistCoverData".into(), serde_json::Value::Object(cover_map));
+            }
+        }
+        serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
     }
 
     pub async fn import_json(&self, raw: &str) -> Result<LibrarySnapshot, String> {
-        let parsed: StoreData = serde_json::from_str(raw).map_err(|e| format!("Invalid backup file: {}", e))?;
+        let mut parsed: StoreData = serde_json::from_str(raw).map_err(|e| format!("Invalid backup file: {}", e))?;
+        if let Some(serde_json::Value::Object(map)) = parsed.extra.remove("playlistCoverData") {
+            let dir = self.covers_dir();
+            let _ = fs::create_dir_all(&dir);
+            for p in &mut parsed.playlists {
+                if let Some(uri) = map.get(&p.id).and_then(|v| v.as_str()) {
+                    if let Some((bytes, ext)) = decode_data_uri(uri) {
+                        let safe: String = p.id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                        let dest = dir.join(format!("img.{safe}.restored.{ext}"));
+                        if fs::write(&dest, &bytes).is_ok() {
+                            p.cover = Some(dest.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
+        }
         {
             let mut store = self.data.write().await;
             *store = parsed;
@@ -994,6 +1212,7 @@ impl Library {
                     description: p.description.clone(),
                     device_name: None,
                     device_id: None,
+                    in_my_playlists: false,
                 }
             })
             .collect();
@@ -1014,10 +1233,11 @@ impl Library {
                     .filter(|t| !t.is_empty())
                     .take(4)
                     .collect(),
-                cover: None,
-                description: None,
+                cover: p.cover.clone(),
+                description: p.description.clone(),
                 device_name: Some(p.device_name.clone()),
                 device_id: Some(p.device_id.clone()),
+                in_my_playlists: store.shown_mirrored.contains(&p.id),
             })
             .collect();
 
@@ -1089,10 +1309,17 @@ impl Library {
 
         let mut month_counts: HashMap<String, usize> = HashMap::new();
         let mut total_plays = 0usize;
+        // what was really heard where some device said, the song's length where nobody did
+        let mut total_ms = 0i64;
         for ev in &store.events {
             if ev.played_at >= start_of_month {
                 *month_counts.entry(ev.song_id.clone()).or_insert(0) += 1;
                 total_plays += 1;
+                total_ms += if ev.play_time > 0 {
+                    ev.play_time
+                } else {
+                    store.songs.get(&ev.song_id).and_then(|s| s.item.duration).unwrap_or(200).max(0) * 1000
+                };
             }
         }
 
@@ -1108,11 +1335,8 @@ impl Library {
         top_songs.sort_by(|a, b| b.plays.cmp(&a.plays));
 
         let mut artist_plays: HashMap<String, (Option<String>, usize)> = HashMap::new();
-        let mut total_seconds = 0usize;
         for (id, &plays) in &month_counts {
             if let Some(s) = store.songs.get(id) {
-                let dur = s.item.duration.unwrap_or(200).max(0) as usize;
-                total_seconds += dur * plays;
                 for artist in s.item.artists.iter().take(2) {
                     let entry = artist_plays
                         .entry(artist.name.clone())
@@ -1136,7 +1360,7 @@ impl Library {
         let recap = MonthRecap {
             month_label,
             plays: total_plays,
-            minutes: total_seconds / 60,
+            minutes: (total_ms / 60_000) as usize,
             top_songs,
             top_artists,
         };
@@ -1151,7 +1375,20 @@ impl Library {
             gacha_pool,
             recap,
             device_playlists,
+            lyrics_offsets: store.lyrics_offsets.clone(),
         }
+    }
+
+    // saves or clears a per-song lyrics timing offset in milliseconds
+    pub async fn set_lyrics_offset(&self, song_id: &str, offset_ms: i32) {
+        let clamped = offset_ms.clamp(-15_000, 15_000);
+        let mut store = self.data.write().await;
+        if clamped == 0 {
+            store.lyrics_offsets.remove(song_id);
+        } else {
+            store.lyrics_offsets.insert(song_id.to_string(), clamped);
+        }
+        self.save(&store).await;
     }
 
     pub async fn songs_by_ids(&self, ids: &[String]) -> Vec<SongItem> {
@@ -1179,13 +1416,49 @@ impl Library {
                 .iter()
                 .filter_map(|sid| store.songs.get(sid).map(|s| s.item.clone()))
                 .collect();
-            return Some((p.name.clone(), None, None, songs));
+            return Some((p.name.clone(), p.cover.clone(), p.description.clone(), songs));
         }
         None
     }
 }
 
 const DAY_MS: i64 = 86_400_000;
+const MAX_EVENTS: usize = 50_000;
+const MAX_SYNC_COVER_BYTES: usize = 512 * 1024;
+
+// encodes a local playlist cover file as a data URI for portable sync and backups
+pub fn cover_as_data_uri(cover: &str) -> Option<String> {
+    use base64::Engine;
+    let path = Path::new(cover);
+    if !path.is_absolute() || !path.is_file() {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_SYNC_COVER_BYTES {
+        return None;
+    }
+    let mime = match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        _ => "image/jpeg",
+    };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Some(format!("data:{mime};base64,{encoded}"))
+}
+
+// decodes a base64 data URI back into image bytes and extension
+pub fn decode_data_uri(uri: &str) -> Option<(Vec<u8>, &'static str)> {
+    use base64::Engine;
+    let rest = uri.strip_prefix("data:")?;
+    let (meta, body) = rest.split_once(";base64,")?;
+    let ext = match meta {
+        "image/png" => "png",
+        "image/webp" => "webp",
+        _ => "jpg",
+    };
+    let bytes = base64::engine::general_purpose::STANDARD.decode(body.trim()).ok()?;
+    (!bytes.is_empty() && bytes.len() <= 2 * 1024 * 1024).then_some((bytes, ext))
+}
 
 // a fresh id for a playlist about to be made
 pub fn new_playlist_id() -> String {
@@ -1232,6 +1505,46 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mochy-lib-test-{tag}-{}", Uuid::new_v4()));
         let _ = fs::create_dir_all(&dir);
         dir
+    }
+
+    #[tokio::test]
+    async fn a_device_playlist_stays_in_my_playlists_across_syncs() {
+        let dir = temp_dir("shown-mirrored");
+        let path = dir.join("Library.json");
+        let lib = Library::open(path.clone());
+        let song = SongItem {
+            id: "s1".into(),
+            title: "Song".into(),
+            artists: vec![],
+            album: None,
+            duration: Some(180),
+            thumbnail: String::new(),
+            explicit: false,
+            music_video_type: None,
+            source: None,
+        };
+        let remote = || RemoteLibrary {
+            songs: HashMap::from([("s1".to_string(), song.clone())]),
+            playlists: vec![RemotePlaylist { id: "gym".into(), name: "Gym".into(), song_ids: vec!["s1".into()], cover: None, description: None, cover_bytes: None }],
+            ..RemoteLibrary::default()
+        };
+        lib.apply_remote("phone", "Pixel", remote(), 0).await;
+        let id = "link:phone:gym";
+        assert!(!lib.snapshot().await.device_playlists[0].in_my_playlists);
+
+        assert!(lib.toggle_in_my_playlists(id).await);
+        lib.apply_remote("phone", "Pixel", remote(), 1).await;
+        assert!(lib.snapshot().await.device_playlists[0].in_my_playlists, "a sync replaces the mirrors but keeps the choice");
+        assert!(Library::open(path.clone()).snapshot().await.device_playlists[0].in_my_playlists, "the choice is saved");
+
+        assert!(!lib.toggle_in_my_playlists(id).await);
+        assert!(!lib.snapshot().await.device_playlists[0].in_my_playlists);
+
+        lib.toggle_in_my_playlists(id).await;
+        lib.forget_device("phone").await;
+        lib.apply_remote("phone", "Pixel", remote(), 2).await;
+        assert!(!lib.snapshot().await.device_playlists[0].in_my_playlists, "unpairing clears the device's choices");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1295,6 +1608,86 @@ mod tests {
         let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert!(saved["playlists"][0].get("cover").is_none());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn yt_song(id: &str, secs: i64) -> SongItem {
+        SongItem {
+            id: id.into(),
+            title: format!("Song {id}"),
+            artists: vec![],
+            album: None,
+            duration: Some(secs),
+            thumbnail: String::new(),
+            explicit: false,
+            music_video_type: None,
+            source: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listen_goes_out_at_the_moment_its_play_was_counted() {
+        let dir = temp_dir("listen");
+        let lib = Library::open(dir.join("Library.json"));
+        let at = Library::now_ms() - 120_000;
+        lib.record_play(yt_song("a", 200), at).await;
+        lib.record_listen(yt_song("a", 200), at, 95_000).await;
+        // a checkpoint that lost the race with the song's end doesn't count it twice
+        lib.record_listen(yt_song("a", 200), at, 95_000).await;
+        let (entries, _, _) = lib.journal_since(0).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!((entries[0].at, entries[0].play_time), (at, 95_000));
+        let store = lib.data.read().await;
+        assert_eq!(store.events.len(), 1);
+        assert_eq!(store.events[0].play_time, 95_000);
+        assert_eq!(store.songs["a"].listened_ms, 95_000);
+        drop(store);
+        // the same play coming back from the phone is the one already here
+        let remote = RemoteLibrary { events: vec![("a".into(), at, 95_000)], ..Default::default() };
+        lib.apply_remote("phone", "Phone", remote, 1).await;
+        assert_eq!(lib.data.read().await.events.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_song_cut_off_by_quitting_is_counted_next_time() {
+        let dir = temp_dir("pending");
+        let path = dir.join("Library.json");
+        let at = Library::now_ms() - 60_000;
+        {
+            let lib = Library::open(path.clone());
+            lib.record_play(yt_song("b", 240), at).await;
+            lib.checkpoint_listen(&PendingListen { song: yt_song("b", 240), started_at: at, listened_ms: 60_000 });
+        }
+        let lib = Library::open(path);
+        lib.finish_pending_listen().await;
+        let (entries, _, _) = lib.journal_since(0).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!((entries[0].song_id.as_str(), entries[0].at, entries[0].play_time), ("b", at, 60_000));
+        assert!(!dir.join("PendingListen.json").exists());
+        // nothing left over to count again
+        lib.finish_pending_listen().await;
+        assert_eq!(lib.journal_since(0).await.0.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_recap_counts_time_really_heard() {
+        let dir = temp_dir("recap");
+        let lib = Library::open(dir.join("Library.json"));
+        let now = Library::now_ms();
+        let remote = RemoteLibrary {
+            songs: [("c".to_string(), yt_song("c", 300)), ("d".to_string(), yt_song("d", 180))].into_iter().collect(),
+            // one play heard for two minutes, one with no time said, which falls back to the song's three minutes
+            events: vec![("c".into(), now - 1_000, 120_000), ("d".into(), now - 2_000, 0)],
+            ..Default::default()
+        };
+        lib.apply_remote("phone", "Phone", remote, 0).await;
+        let recap = lib.snapshot().await.recap;
+        // start of month could fall between the two, only check when both are in it
+        if recap.plays == 2 {
+            assert_eq!(recap.minutes, 5);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

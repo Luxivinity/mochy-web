@@ -21,8 +21,13 @@ impl LyricsHTTP {
         let client = Client::builder()
             .timeout(Duration::from_secs(12))
             .user_agent(USER_AGENT)
+            .pool_max_idle_per_host(4)
             .build()
             .expect("Failed to build LyricsHTTP client");
+        Self::with_client(client)
+    }
+
+    pub fn with_client(client: Client) -> Arc<Self> {
         Arc::new(Self {
             client,
             deezer_token: RwLock::new(None),
@@ -73,6 +78,7 @@ impl LyricsHTTP {
         let mut req = self
             .client
             .get(&url)
+            .header("User-Agent", USER_AGENT)
             .header("Accept", "application/json, text/plain, */*")
             .timeout(Duration::from_secs(timeout_secs));
         for (k, v) in headers {
@@ -95,6 +101,7 @@ impl LyricsHTTP {
         let mut req = self
             .client
             .post(url)
+            .header("User-Agent", USER_AGENT)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/plain, */*")
             .timeout(Duration::from_secs(10));
@@ -496,7 +503,7 @@ pub async fn lrcred_lyrics(http: &LyricsHTTP, query: &LyricsQuery) -> Option<Str
             .collect();
         // an isrc is twelve letters and digits, anything else never goes into the url
         let Some(isrc) = best_match(&candidates, &query.title, &query.artist, query.duration).filter(|i| !i.is_empty() && i.chars().all(|c| c.is_ascii_alphanumeric())) else { continue };
-        let response = http.client.get(format!("{BASE}/s/{isrc}.ttml")).timeout(Duration::from_secs(10)).send().await.ok()?.error_for_status().ok()?;
+        let response = http.client.get(format!("{BASE}/s/{isrc}.ttml")).header("User-Agent", USER_AGENT).timeout(Duration::from_secs(10)).send().await.ok()?.error_for_status().ok()?;
         return TTMLParser::to_lrc(&response.text().await.ok()?);
     }
     None

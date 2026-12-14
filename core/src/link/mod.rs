@@ -32,6 +32,8 @@ const MAX_WRONG_TRIES: u32 = 5;
 // a device that hasn't said hello for this long is closed or gone
 const LIVE_FOR_MS: i64 = 70_000;
 const HEARTBEAT: Duration = Duration::from_secs(20);
+// a phone on screen says hello every 20 seconds, so three minutes of silence while it answers ours means it can't get through
+const UNREACHABLE_AFTER_MS: i64 = 180_000;
 // a library is pulled again when the phone says it changed, but not more often than this
 const MIN_SYNC_GAP_MS: i64 = 90_000;
 // and at least this often while both are around
@@ -185,6 +187,8 @@ pub struct LiveDevice {
     pub stream: Option<bool>,
     pub rev: Option<i64>,
     pub lib: Option<String>,
+    pub user: Option<String>,
+    pub avatar: Option<String>,
 }
 
 impl LiveDevice {
@@ -301,6 +305,7 @@ pub struct LinkStateView {
     pub kind: String,
     pub port: u16,
     pub address: Option<String>,
+    pub gateway: Option<String>,
     pub devices: Vec<DeviceView>,
     pub nearby: Vec<Peer>,
     pub pairing: Option<PairingView>,
@@ -340,6 +345,10 @@ pub struct LinkHub {
     // devices that came back since the last heartbeat, synced at the next one
     returned: Mutex<HashSet<String>>,
     revision: AtomicI64,
+    // when each paired device last called this computer, and whether "they can't reach us" was raised this run
+    inbound: std::sync::Mutex<HashMap<String, i64>>,
+    started_at: i64,
+    unreachable_said: AtomicBool,
     controller: RwLock<Option<(String, i64)>>,
     // the steered device and the settings of this computer it last took, so only changes go after the first time
     followed: Mutex<Option<(String, serde_json::Map<String, Value>)>>,
@@ -353,10 +362,16 @@ pub struct LinkHub {
     strikes: std::sync::Mutex<HashMap<String, (u32, i64)>>,
     // the device's library sum at its last good sync, to tell whether there's anything new to pull
     synced_lib: RwLock<HashMap<String, String>>,
+    // last playlists fingerprint pushed to each paired device so cover/name edits sync promptly over LAN
+    pushed_lists: RwLock<HashMap<String, String>>,
+    // the device's monotonic revision at its last good sync (phone sends rev even when not mirror-pulling as a TV)
+    synced_rev: RwLock<HashMap<String, i64>>,
+    // the avatar stamp last downloaded per paired device
+    synced_avatars: RwLock<HashMap<String, String>>,
+    // a Mochy peer found directly on the Wi-Fi/hotspot default gateway when mDNS is unavailable
+    gateway_peer: RwLock<Option<Peer>>,
+    // single shared http client for LAN calls, cloud sync, and long song transfers (uses read_timeout + per-request timeouts)
     client: reqwest::Client,
-    slow: reqwest::Client,
-    // for a song file there's no limit on the whole transfer, a long flac plays for as long as it plays
-    stream: reqwest::Client,
     // where events go, the native app's ui, set once when the link starts
     events: OnceLock<EventSink>,
     // the app's own version, which the phone shows next to this computer's name
@@ -378,24 +393,153 @@ fn new_code() -> String {
     (raw % 900_000 + 100_000).to_string()
 }
 
-// this computer's address on the wi-fi, for a network that hides devices from each other
-pub fn local_address() -> Option<String> {
-    const VIRTUAL: &[&str] = &["utun", "tun", "tap", "ppp", "wg", "docker", "veth", "br-", "vmnet", "vboxnet", "bridge", "awdl", "llw", "anpi", "zt"];
-    let mut found: Vec<(u8, std::net::Ipv4Addr)> = if_addrs::get_if_addrs()
-        .ok()?
+const VIRTUAL_IFACE_PREFIXES: &[&str] = &[
+    "utun", "tun", "tap", "ppp", "wg", "docker", "veth", "br-", "vmnet", "vboxnet", "bridge", "awdl", "llw", "anpi", "zt", "tailscale",
+    "virbr", "podman", "cni-", "flannel", "waydroid",
+];
+
+// real LAN IPv4 addresses on non-virtual interfaces, excluding Tailscale CGNAT when a private LAN IP exists
+pub fn lan_ipv4_addrs() -> Vec<std::net::Ipv4Addr> {
+    let Ok(ifaces) = if_addrs::get_if_addrs() else { return Vec::new() };
+    let mut ranked: Vec<(u8, std::net::Ipv4Addr)> = ifaces
         .into_iter()
-        .filter(|i| !i.is_loopback() && !VIRTUAL.iter().any(|v| i.name.starts_with(v)))
+        .filter(|i| !i.is_loopback() && !VIRTUAL_IFACE_PREFIXES.iter().any(|v| i.name.starts_with(v)))
         .filter_map(|i| match i.ip() {
-            std::net::IpAddr::V4(v4) if !v4.is_link_local() => {
-                let rank = if v4.octets()[0] == 192 && v4.octets()[1] == 168 { 0 } else if v4.is_private() { 1 } else { 2 };
-                Some((rank, v4))
-            }
+            std::net::IpAddr::V4(v4) => mdns::rank_ipv4(v4),
             _ => None,
         })
         .collect();
-    found.sort();
-    found.first().map(|(_, ip)| ip.to_string())
+    ranked.sort();
+    ranked.dedup();
+    if ranked.iter().any(|(r, _)| *r <= 1) {
+        ranked.retain(|(r, ip)| *r <= 2 && !mdns::is_cgnat_ipv4(*ip));
+    }
+    ranked.into_iter().map(|(_, ip)| ip).collect()
 }
+
+// parses Linux /proc/net/route for the best non-virtual default IPv4 gateway (mobile hotspot phone IP!)
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_proc_net_route_gateway(route_table: &str) -> Option<std::net::Ipv4Addr> {
+    let mut best: Option<(u8, std::net::Ipv4Addr)> = None;
+    for line in route_table.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let (iface, dest, gw_hex, flags_hex) = (cols[0], cols[1], cols[2], cols[3]);
+        if dest != "00000000" || VIRTUAL_IFACE_PREFIXES.iter().any(|v| iface.starts_with(v)) {
+            continue;
+        }
+        let Ok(flags) = u32::from_str_radix(flags_hex, 16) else { continue };
+        // RTF_UP (0x1) | RTF_GATEWAY (0x2)
+        if flags & 0x3 != 0x3 {
+            continue;
+        }
+        let Ok(raw) = u32::from_str_radix(gw_hex, 16) else { continue };
+        if raw == 0 {
+            continue;
+        }
+        let ip = std::net::Ipv4Addr::from(raw.to_ne_bytes());
+        if let Some((rank, ip)) = mdns::rank_ipv4(ip) {
+            if rank <= 1 && best.is_none_or(|b| (rank, ip) < b) {
+                best = Some((rank, ip));
+            }
+        }
+    }
+    best.map(|(_, ip)| ip)
+}
+
+// the Wi-Fi / mobile hotspot router IP (on phone hotspot this is the phone itself)
+pub fn gateway_address() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(table) = std::fs::read_to_string("/proc/net/route") {
+            return parse_proc_net_route_gateway(&table).map(|ip| ip.to_string());
+        }
+    }
+    None
+}
+
+// this computer's address on the wi-fi, for a network that hides devices from each other
+pub fn local_address() -> Option<String> {
+    lan_ipv4_addrs().into_iter().next().map(|ip| ip.to_string())
+}
+
+fn pref_get<'a>(root: &'a Value, path: &[&str]) -> Option<&'a Value> {
+    let mut cur = root;
+    for &key in path {
+        cur = cur.get(key)?;
+    }
+    Some(cur)
+}
+
+fn pref_set(settings: &mut AppSettings, path: &[&str], value: Value) {
+    if !settings.prefs.is_object() {
+        settings.prefs = json!({});
+    }
+    let mut cur = &mut settings.prefs;
+    for &key in &path[..path.len().saturating_sub(1)] {
+        if !cur.get(key).is_some_and(Value::is_object) {
+            cur[key] = json!({});
+        }
+        cur = &mut cur[key];
+    }
+    if let Some(&last) = path.last() {
+        cur[last] = value;
+    }
+}
+
+fn effective_profile_name(settings: &AppSettings) -> String {
+    let from_prefs = pref_get(&settings.prefs, &["profile", "name"])
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match from_prefs {
+        Some(n) => n.to_string(),
+        None => settings.profile_name.trim().to_string(),
+    }
+}
+
+fn avatar_mime_from_bytes(bytes: &[u8]) -> (&'static str, &'static str) {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        ("image/png", "png")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        ("image/webp", "webp")
+    } else {
+        ("image/jpeg", "jpg")
+    }
+}
+
+fn avatar_file_info(settings: &AppSettings) -> Option<(PathBuf, String)> {
+    let raw = pref_get(&settings.prefs, &["profile", "avatarPath"])
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let path = PathBuf::from(raw);
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 10 * 1024 * 1024 {
+        return None;
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    Some((path, format!("{}:{}", meta.len(), mtime)))
+}
+
+const LINK_EQ_FREQS: [f32; 6] = [60.0, 230.0, 910.0, 3600.0, 7500.0, 14000.0];
+const LINK_EQ_TYPES: [&str; 6] = ["LSC", "PK", "PK", "PK", "PK", "HSC"];
+const LINK_EQ_PRESETS: &[(&str, &str, [f32; 6])] = &[
+    ("flat", "Flat", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("bass", "Bass nya mendat mendut", [5.5, 3.0, 0.0, -0.5, 0.5, 1.0]),
+    ("vocal", "Vocal", [-1.5, 0.5, 3.5, 4.0, 1.5, -0.5]),
+    ("warm", "Warm", [3.0, 2.5, 0.5, -1.5, -2.0, -2.5]),
+    ("bright", "Bright", [-1.0, 0.0, 1.0, 2.5, 4.0, 4.5]),
+    ("vshape", "V-Shape", [4.5, 1.5, -2.5, -1.0, 2.5, 4.5]),
+    ("late", "Late Night", [-3.5, 1.0, 2.0, 1.5, -1.0, -3.0]),
+];
 
 fn computer_name() -> String {
     #[cfg(target_os = "macos")]
@@ -498,19 +642,8 @@ impl LinkHub {
         }
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(4))
-            .timeout(Duration::from_secs(30))
-            .no_proxy()
-            .build()
-            .unwrap_or_default();
-        let slow = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(4))
-            .timeout(Duration::from_secs(180))
-            .no_proxy()
-            .build()
-            .unwrap_or_default();
-        let stream = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(4))
             .read_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(4)
             .no_proxy()
             .build()
             .unwrap_or_default();
@@ -536,6 +669,9 @@ impl LinkHub {
             sync_status: RwLock::new(HashMap::new()),
             syncing: Mutex::new(HashSet::new()),
             revision: AtomicI64::new(now_ms()),
+            inbound: std::sync::Mutex::new(HashMap::new()),
+            started_at: now_ms(),
+            unreachable_said: AtomicBool::new(false),
             controller: RwLock::new(None),
             followed: Mutex::new(None),
             cloud: Mutex::new(cloud_state),
@@ -545,9 +681,11 @@ impl LinkHub {
             returned: Mutex::new(HashSet::new()),
             strikes: std::sync::Mutex::new(HashMap::new()),
             synced_lib: RwLock::new(HashMap::new()),
+            pushed_lists: RwLock::new(HashMap::new()),
+            synced_rev: RwLock::new(HashMap::new()),
+            synced_avatars: RwLock::new(HashMap::new()),
+            gateway_peer: RwLock::new(None),
             client,
-            slow,
-            stream,
             events: OnceLock::new(),
             app_version: OnceLock::new(),
             name_cache: std::sync::RwLock::new(computer_name()),
@@ -574,6 +712,11 @@ impl LinkHub {
 
     fn changed(&self) {
         self.emit("link://changed", Value::Null);
+    }
+
+    // a line for the app's log file; eprintln goes nowhere in a windows gui build
+    fn note(&self, line: impl Into<String>) {
+        self.emit("link://log", Value::String(format!("[link] {}", line.into())));
     }
 
     // brings the link up, the server, the wi-fi watch, the hello loop and the remote's poll, and its events go to emit
@@ -645,11 +788,16 @@ impl LinkHub {
         match http::Server::start(LINK_PORT, handler).await {
             Ok(server) => {
                 let port = server.port;
+                if port != LINK_PORT {
+                    self.note(format!("port {LINK_PORT} was unavailable, link server on {port} instead"));
+                } else {
+                    self.note(format!("link server listening on 0.0.0.0:{port}, lan address {:?}", local_address()));
+                }
                 *slot = Some(server);
                 port
             }
             Err(e) => {
-                eprintln!("[link] couldn't start the link server: {e}");
+                self.note(format!("couldn't start the link server: {e}"));
                 0
             }
         }
@@ -661,11 +809,13 @@ impl LinkHub {
         let port = self.port().await;
         if any && port > 0 {
             let name = self.name().await;
+            let addrs = lan_ipv4_addrs();
             self.mdns.advertise(
                 PHONE_SERVICE,
                 &format!("Mochy {}", name),
                 &host_label(&self.me),
                 port,
+                &addrs,
                 &[(mdns::ATTR_ID, &self.me), (mdns::ATTR_NAME, &name), (mdns::ATTR_KIND, KIND)],
             );
         } else {
@@ -706,12 +856,17 @@ impl LinkHub {
             })
             .collect();
         let paired: HashSet<&str> = store.devices.iter().map(|d| d.id.as_str()).collect();
-        let nearby = self
+        let mut nearby: Vec<Peer> = self
             .mdns
             .peers(PAIR_SERVICE)
             .into_iter()
             .filter(|p| p.id != self.me && !paired.contains(p.id.as_str()))
             .collect();
+        if let Some(gw) = self.gateway_peer.read().await.clone() {
+            if !gw.id.is_empty() && gw.id != self.me && !paired.contains(gw.id.as_str()) && !nearby.iter().any(|p| p.id == gw.id) {
+                nearby.push(gw);
+            }
+        }
         let pairing = self.pairing.lock().await.as_ref().map(|p| (p.code.clone(), p.port));
         let name = self.name().await;
         let controller = self
@@ -727,6 +882,7 @@ impl LinkHub {
             kind: KIND.into(),
             port: self.port().await,
             address: local_address(),
+            gateway: gateway_address(),
             devices,
             nearby,
             pairing: pairing.map(|(code, port)| PairingView { code, name, address: local_address(), port }),
@@ -833,7 +989,8 @@ impl LinkHub {
         let path = req.path.clone();
         match path.as_str() {
             "/hello" => self.on_hello(&req, &device).await,
-            "/avatar" | "/library" => Response::status(404, "not here"),
+            "/avatar" => self.serve_avatar().await,
+            "/library" => Response::status(404, "not here"),
             "/library.json" => {
                 if !device.mirror_library {
                     return Response::status(403, "library sharing is off");
@@ -861,9 +1018,13 @@ impl LinkHub {
                 Some((bytes, mime)) => Response::bytes(bytes, &mime).with_header("Cache-Control", "max-age=86400"),
                 None => Response::status(404, ""),
             },
+            p if p.starts_with("/playlist-cover/") => match self.library.playlist_cover_bytes(&p["/playlist-cover/".len()..]).await {
+                Some((bytes, mime)) => Response::bytes(bytes, mime).with_header("Cache-Control", "max-age=86400"),
+                None => Response::status(404, ""),
+            },
             "/changes" if req.method == "POST" => {
                 if device.mirror_library {
-                    self.apply_incoming(&req.json()).await;
+                    self.apply_incoming(&req.json(), device.kind != KIND).await;
                 }
                 Response::ok()
             }
@@ -875,6 +1036,18 @@ impl LinkHub {
         }
     }
 
+    async fn serve_avatar(&self) -> Response {
+        let settings = self.library.get_settings().await;
+        let Some((path, _)) = avatar_file_info(&settings) else {
+            return Response::status(404, "no avatar");
+        };
+        let Ok(bytes) = tokio::fs::read(&path).await else {
+            return Response::status(404, "no avatar");
+        };
+        let (mime, _) = avatar_mime_from_bytes(&bytes);
+        Response::bytes(bytes, mime).with_header("Cache-Control", "no-store")
+    }
+
     // a phone says where its own link server is, and this computer answers with what it is and what it allows
     async fn on_hello(&self, req: &Request, device: &PairedDevice) -> Response {
         let port = req.query.get("port").or_else(|| req.query.get("tvPort")).and_then(|p| p.parse::<u16>().ok()).filter(|p| *p > 0);
@@ -882,11 +1055,13 @@ impl LinkHub {
             self.mark_live(&device.id, &req.remote_host(), port, None).await;
         }
         let settings = self.library.get_settings().await;
+        let avatar_stamp = avatar_file_info(&settings).map(|(_, stamp)| stamp).unwrap_or_default();
         Response::json(&json!({
             "id": self.me,
             "name": self.name().await,
             "kind": KIND,
-            "user": settings.profile_name,
+            "user": effective_profile_name(&settings),
+            "avatar": avatar_stamp,
             "protocol": PROTOCOL,
             "dbVersion": 0,
             "appVersion": self.app_version.get().copied().unwrap_or_default(),
@@ -1013,7 +1188,27 @@ impl LinkHub {
 
     async fn settings_json(&self) -> Value {
         let s = self.library.get_settings().await;
+        let eq_enabled = pref_get(&s.prefs, &["audioLab", "eq", "enabled"]).and_then(Value::as_bool).unwrap_or(false);
+        let eq_preset = pref_get(&s.prefs, &["audioLab", "eq", "presetId"]).and_then(Value::as_str).unwrap_or("flat");
+        let mut eq_options: Vec<Value> = LINK_EQ_PRESETS
+            .iter()
+            .map(|(id, label, _)| json!({ "value": id, "label": label }))
+            .collect();
+        if !LINK_EQ_PRESETS.iter().any(|(id, _, _)| *id == eq_preset) {
+            eq_options.push(json!({ "value": eq_preset, "label": "Custom" }));
+        }
+        let transition = pref_get(&s.prefs, &["playback", "transition"]).and_then(Value::as_str).unwrap_or("gapless");
+        let crossfade_secs = pref_get(&s.prefs, &["playback", "crossfadeSecs"])
+            .and_then(Value::as_f64)
+            .unwrap_or(6.0)
+            .clamp(1.0, 12.0);
         json!([
+            { "key": "eqEnabled", "section": "Audio Lab", "title": "Equalizer", "type": "switch", "value": eq_enabled },
+            { "key": "eqPreset", "section": "Audio Lab", "title": "Equalizer preset", "type": "choice", "value": eq_preset, "options": eq_options },
+            { "key": "transition", "section": "Playback", "title": "Song transition", "type": "choice", "value": transition,
+              "options": [{ "value": "gapless", "label": "Gapless" }, { "value": "crossfade", "label": "Crossfade" }] },
+            { "key": "crossfadeSeconds", "section": "Playback", "title": "Crossfade length", "type": "seconds",
+              "value": crossfade_secs, "min": 1.0, "max": 12.0, "step": 1.0 },
             { "key": "normalize", "section": "Playback", "title": "Even out loudness", "type": "switch", "value": s.normalize_volume },
             { "key": "audioQuality", "section": "YouTube", "title": "Audio quality", "type": "choice",
               "value": if s.high_quality_audio { "HIGH" } else { "LOW" },
@@ -1050,14 +1245,49 @@ impl LinkHub {
             return true;
         }
         let flag = value.as_bool();
+        let num = value.as_f64();
         let text = value.as_str().map(str::to_string);
-        match (key, flag, text) {
-            ("normalize", Some(v), _) => s.normalize_volume = v,
-            ("lyricsBlur", Some(v), _) => s.lyrics_blur = v,
-            ("lyricsGlow", Some(v), _) => s.lyrics_glow = v,
-            ("animatedBackgrounds", Some(v), _) => s.animated_backgrounds = v,
-            ("audioQuality", _, Some(v)) if v == "HIGH" || v == "LOW" => s.high_quality_audio = v == "HIGH",
-            ("playerBarStyle", _, Some(v)) if ["auto", "classic", "compact", "classicWithNav", "compactWithNav"].contains(&v.as_str()) => {
+        match (key, flag, num, text) {
+            ("normalize", Some(v), _, _) => s.normalize_volume = v,
+            ("lyricsBlur", Some(v), _, _) => s.lyrics_blur = v,
+            ("lyricsGlow", Some(v), _, _) => s.lyrics_glow = v,
+            ("animatedBackgrounds", Some(v), _, _) => s.animated_backgrounds = v,
+            ("eqEnabled", Some(v), _, _) => pref_set(&mut s, &["audioLab", "eq", "enabled"], json!(v)),
+            ("eqPreset", _, _, Some(v)) => {
+                let Some((_, _, gains)) = LINK_EQ_PRESETS.iter().find(|(id, _, _)| *id == v) else {
+                    return false;
+                };
+                let nodes: Vec<Value> = (0..6)
+                    .map(|i| {
+                        json!({
+                            "id": format!("b{i}"),
+                            "type": LINK_EQ_TYPES[i],
+                            "freq": LINK_EQ_FREQS[i],
+                            "gain": (gains[i] * 10.0).round() / 10.0,
+                            "q": if i == 0 || i == 5 { 0.71 } else { 1.41 },
+                            "enabled": true,
+                        })
+                    })
+                    .collect();
+                pref_set(&mut s, &["audioLab", "eq", "nodes"], Value::Array(nodes));
+                pref_set(&mut s, &["audioLab", "eq", "presetId"], Value::String(v.clone()));
+                if v != "flat" {
+                    pref_set(&mut s, &["audioLab", "eq", "enabled"], json!(true));
+                }
+            }
+            ("transition", _, _, Some(v)) if v == "gapless" || v == "crossfade" => {
+                pref_set(&mut s, &["playback", "transition"], Value::String(v));
+            }
+            ("crossfadeSeconds", _, Some(v), _) => {
+                let secs = v.clamp(1.0, 12.0).round();
+                pref_set(&mut s, &["playback", "crossfadeSecs"], json!(secs));
+                pref_set(&mut s, &["playback", "transition"], json!("crossfade"));
+            }
+            ("audioQuality", _, _, Some(v)) if v == "HIGH" || v == "LOW" => {
+                s.high_quality_audio = v == "HIGH";
+                s.audio_quality = if v == "HIGH" { "high" } else { "low" }.into();
+            }
+            ("playerBarStyle", _, _, Some(v)) if ["auto", "classic", "compact", "classicWithNav", "compactWithNav"].contains(&v.as_str()) => {
                 s.player_bar_style = v
             }
             _ => return false,
@@ -1067,7 +1297,8 @@ impl LinkHub {
         true
     }
 
-    async fn apply_incoming(&self, body: &Value) {
+    // phone_clock for an android device, whose play times are its wall clock
+    async fn apply_incoming(&self, body: &Value, phone_clock: bool) {
         let rows = body.get("rows").and_then(|r| r.get("song")).and_then(|s| s.as_array()).cloned().unwrap_or_default();
         let mut artists: HashMap<String, String> = HashMap::new();
         for a in body.get("rows").and_then(|r| r.get("artist")).and_then(|s| s.as_array()).into_iter().flatten() {
@@ -1109,7 +1340,11 @@ impl LinkHub {
             .and_then(|v| v.as_array())
             .map(|a| {
                 a.iter()
-                    .filter_map(|p| Some((p.get("songId")?.as_str()?.to_string(), p.get("timestamp")?.as_i64()?)))
+                    .filter_map(|p| {
+                        let at = p.get("timestamp")?.as_i64()?;
+                        let at = if phone_clock { snapshot::phone_to_utc(at) } else { at };
+                        Some((p.get("songId")?.as_str()?.to_string(), at, p.get("playTime").and_then(|v| v.as_i64()).unwrap_or(0)))
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -1122,6 +1357,9 @@ impl LinkHub {
 
     async fn seen(&self, id: &str) {
         let now = now_ms();
+        if let Ok(mut inbound) = self.inbound.lock() {
+            inbound.insert(id.to_string(), now);
+        }
         let mut store = self.store.write().await;
         if let Some(d) = store.devices.iter_mut().find(|d| d.id == id) {
             // written at most once a minute, a phone calls every few seconds while it's steering
@@ -1140,6 +1378,9 @@ impl LinkHub {
             None => return,
         };
         let was_around = self.live.read().await.get(id).map(|l| now_ms() - l.seen_at < LIVE_FOR_MS).unwrap_or(false);
+        if !was_around {
+            self.note(format!("{id} came around at {host}:{port}"));
+        }
         let previous = self.live.read().await.get(id).cloned();
         let live = LiveDevice {
             id: id.to_string(),
@@ -1150,7 +1391,21 @@ impl LinkHub {
             mirror: hello.and_then(|h| h.get("mirror")).and_then(|v| v.as_bool()).or(previous.as_ref().and_then(|p| p.mirror)),
             stream: hello.and_then(|h| h.get("stream")).and_then(|v| v.as_bool()).or(previous.as_ref().and_then(|p| p.stream)),
             rev: hello.and_then(|h| h.get("rev")).and_then(|v| v.as_i64()).or(previous.as_ref().and_then(|p| p.rev)),
-            lib: hello.and_then(|h| h.get("lib")).and_then(|v| v.as_str()).map(str::to_string).or(previous.and_then(|p| p.lib)),
+            lib: hello.and_then(|h| h.get("lib")).and_then(|v| v.as_str()).map(str::to_string).or_else(|| previous.as_ref().and_then(|p| p.lib.clone())),
+            user: hello
+                .and_then(|h| h.get("user").or_else(|| h.get("userName")))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| previous.as_ref().and_then(|p| p.user.clone())),
+            avatar: hello
+                .and_then(|h| h.get("avatar"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| previous.and_then(|p| p.avatar)),
         };
         self.live.write().await.insert(id.to_string(), live);
         let mut moved = false;
@@ -1264,14 +1519,38 @@ impl LinkHub {
             let server = http::Server::start(PAIR_PORT, handler).await.map_err(|e| e.to_string())?;
             let port = server.port;
             let name = self.name().await;
+            let addrs = lan_ipv4_addrs();
             self.mdns.advertise(
                 PAIR_SERVICE,
                 &format!("Mochy {}", name),
                 &format!("{}-pair", host_label(&self.me)),
                 port,
+                &addrs,
                 &[(mdns::ATTR_ID, &self.me), (mdns::ATTR_NAME, &name), (mdns::ATTR_KIND, KIND)],
             );
             *slot = Some(Pairing { code: new_code(), wrong: 0, port, _server: server });
+            // on Android mobile hotspot, mDNS often stays quiet on the AP interface; probe the hotspot gateway automatically
+            let hub = self.clone();
+            tokio::spawn(async move {
+                while hub.pairing.lock().await.is_some() {
+                    let found = match gateway_address() {
+                        Some(gw) => hub.peer_at(&format!("{gw}:{}", PAIR_PORT)).await.ok().filter(|p| !p.id.is_empty() && p.id != hub.me),
+                        None => None,
+                    };
+                    let changed = {
+                        let mut cur = hub.gateway_peer.write().await;
+                        let diff = cur.as_ref().map(|p| (&p.id, &p.host, p.port)) != found.as_ref().map(|p| (&p.id, &p.host, p.port));
+                        if diff {
+                            *cur = found;
+                        }
+                        diff
+                    };
+                    if changed {
+                        hub.changed();
+                    }
+                    tokio::time::sleep(Duration::from_millis(2200)).await;
+                }
+            });
         }
         let pairing = slot.as_ref().unwrap();
         let _ = link_port;
@@ -1283,6 +1562,7 @@ impl LinkHub {
 
     pub async fn close_pairing(&self) {
         let had = self.pairing.lock().await.take().is_some();
+        *self.gateway_peer.write().await = None;
         self.mdns.withdraw(PAIR_SERVICE);
         if had {
             self.changed();
@@ -1341,6 +1621,25 @@ impl LinkHub {
         let port = body.get("port").and_then(|v| v.as_u64()).map(|p| p as u16).filter(|p| *p > 0).unwrap_or(LINK_PORT);
         let kind = body.get("kind").and_then(|v| v.as_str()).filter(|k| !k.is_empty()).unwrap_or("phone").to_string();
         let name = body.get("phoneName").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("Phone").to_string();
+        let user_hint = body
+            .get("userName")
+            .or_else(|| body.get("user"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let avatar_hint = body
+            .get("avatar")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                body.get("hasAvatar")
+                    .and_then(|v| v.as_bool())
+                    .filter(|b| *b)
+                    .map(|_| format!("pair-{now}"))
+            });
         self.save_paired(PairedDevice {
             id: id.clone(),
             name: name.clone(),
@@ -1359,18 +1658,18 @@ impl LinkHub {
             events_mark: 0,
         })
         .await;
-        self.mark_live(&id, &host, port, None).await;
+        let pair_hello = json!({
+            "user": user_hint,
+            "avatar": avatar_hint,
+        });
+        self.mark_live(&id, &host, port, Some(&pair_hello)).await;
         // a used code is never good twice
         if let Some(p) = self.pairing.lock().await.as_mut() {
             p.code = new_code();
             p.wrong = 0;
         }
         self.emit("link://paired", json!({ "id": id, "name": name }));
-        let hub = self.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            let _ = hub.sync(&id).await;
-        });
+        self.spawn_initial_sync(id, true);
         Response::json(&json!({
             "tvId": self.me,
             "tvName": self.name().await,
@@ -1378,6 +1677,31 @@ impl LinkHub {
             "port": self.port().await,
             "pub": public,
         }))
+    }
+
+    fn spawn_initial_sync(self: &Arc<Self>, id: String, wait_for_server: bool) {
+        let hub = self.clone();
+        tokio::spawn(async move {
+            if wait_for_server {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                if hub.hello(&id).await.is_none() {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    let _ = hub.hello(&id).await;
+                }
+            } else {
+                let _ = hub.hello(&id).await;
+            }
+            let res = hub.sync(&id).await;
+            hub.emit(
+                "link://synced",
+                json!({
+                    "id": id,
+                    "ok": res.is_ok(),
+                    "message": res.as_ref().ok(),
+                    "error": res.as_ref().err(),
+                }),
+            );
+        });
     }
 
     // pairing again keeps the switches set for it before
@@ -1408,7 +1732,13 @@ impl LinkHub {
     // asks a device in pairing mode to take this computer, with the code its screen shows
     pub async fn pair(self: &Arc<Self>, peer_id: Option<String>, address: Option<String>, code: String) -> Result<DeviceView, String> {
         let peer = match (peer_id, address) {
-            (Some(id), _) => self.mdns.find(PAIR_SERVICE, &id).ok_or("That device stopped pairing. Open its pairing screen again.")?,
+            (Some(id), _) => {
+                let gw_match = self.gateway_peer.read().await.as_ref().filter(|p| p.id == id).cloned();
+                self.mdns
+                    .find(PAIR_SERVICE, &id)
+                    .or(gw_match)
+                    .ok_or("That device stopped pairing. Open its pairing screen again.")?
+            }
             (None, Some(address)) => self.peer_at(&address).await?,
             _ => return Err("Pick a device or type its address".into()),
         };
@@ -1425,7 +1755,9 @@ impl LinkHub {
         // only this computer's public half goes over, and the key both sides use is worked out from the two halves and the code
         let (private, public) = auth::new_key_pair().ok_or("Couldn't get ready to pair. Try again.")?;
         let name = self.name().await;
-        let user = self.library.get_settings().await.profile_name;
+        let settings = self.library.get_settings().await;
+        let user = effective_profile_name(&settings);
+        let avatar_stamp = avatar_file_info(&settings).map(|(_, stamp)| stamp);
         let response = self
             .client
             .post(format!("{}/pair", base_url(&peer.host, peer.port)))
@@ -1435,7 +1767,8 @@ impl LinkHub {
                 "phoneName": name,
                 "kind": KIND,
                 "userName": user,
-                "hasAvatar": false,
+                "hasAvatar": avatar_stamp.is_some(),
+                "avatar": avatar_stamp.unwrap_or_default(),
                 "port": link_port,
                 "pub": public,
                 "protocol": PROTOCOL,
@@ -1483,12 +1816,7 @@ impl LinkHub {
         };
         self.save_paired(device).await;
         self.mark_live(&id, &peer.host, port, None).await;
-        let hub = self.clone();
-        let sync_id = id.clone();
-        tokio::spawn(async move {
-            hub.hello(&sync_id).await;
-            let _ = hub.sync(&sync_id).await;
-        });
+        self.spawn_initial_sync(id.clone(), false);
         self.state().await.devices.into_iter().find(|d| d.id == id).ok_or_else(|| "Paired, but lost track of it".to_string())
     }
 
@@ -1529,6 +1857,7 @@ impl LinkHub {
             let hub = self.clone();
             tokio::spawn(async move {
                 if let Some(hello) = hub.hello(&id).await {
+                    hub.check_reachable(&id);
                     hub.maybe_sync(&id, &hello).await;
                     hub.ask_cloud(&id, &hello).await;
                 }
@@ -1536,17 +1865,37 @@ impl LinkHub {
         }
     }
 
+    // this computer reaches the device, but the device hasn't reached this computer in a while: on windows that's
+    // nearly always the firewall turning its calls away, so the app is told once per run to check and repair it
+    fn check_reachable(&self, id: &str) {
+        let now = now_ms();
+        if now - self.started_at < UNREACHABLE_AFTER_MS || self.unreachable_said.load(Ordering::Relaxed) {
+            return;
+        }
+        let last_in = self.inbound.lock().ok().and_then(|m| m.get(id).copied()).unwrap_or(self.started_at);
+        if now - last_in >= UNREACHABLE_AFTER_MS && !self.unreachable_said.swap(true, Ordering::Relaxed) {
+            self.note(format!("{id} answers this computer but hasn't called it in {}s", (now - last_in) / 1000));
+            self.emit("link://unreachable", json!({ "id": id, "port": LINK_PORT }));
+        }
+    }
+
     // true when the device answered, and if it moved to another address or never said where it was it's found by its id
     async fn hello(&self, id: &str) -> Option<Value> {
         let device = self.store.read().await.devices.iter().find(|d| d.id == id).cloned()?;
         let my_port = self.port().await;
+        let port_hint = if device.port > 0 { device.port } else { LINK_PORT };
         let mut targets: Vec<(String, u16)> = Vec::new();
         if let Some(host) = &device.host {
-            targets.push((host.clone(), if device.port > 0 { device.port } else { LINK_PORT }));
+            targets.push((host.clone(), port_hint));
         }
         if let Some(found) = self.mdns.find(PHONE_SERVICE, id) {
             if !targets.iter().any(|(h, p)| *h == found.host && *p == found.port) {
                 targets.push((found.host, found.port));
+            }
+        }
+        if let Some(gw) = gateway_address() {
+            if !targets.iter().any(|(h, p)| *h == gw && *p == port_hint) {
+                targets.push((gw, port_hint));
             }
         }
         for (host, port) in targets {
@@ -1571,7 +1920,14 @@ impl LinkHub {
                         }
                         Turned::Elsewhere => break,
                     },
-                    _ => break,
+                    Ok(r) => {
+                        self.note(format!("hello to {} at {host}:{port} answered {}", device.name, r.status()));
+                        break;
+                    }
+                    Err(e) => {
+                        self.note(format!("hello to {} at {host}:{port} failed: {e}", device.name));
+                        break;
+                    }
                 }
             }
         }
@@ -1631,9 +1987,16 @@ impl LinkHub {
             let mark = marks.get(id).cloned();
             hello.get("lib").and_then(|v| v.as_str()).map(|l| Some(l.to_string()) != mark).unwrap_or(false)
         };
-        let ours = head > device.pushed_seq;
+        let playlists_now = playlists_mark(&self.library.own_playlists().await);
+        let lists_changed = self.pushed_lists.read().await.get(id).is_some_and(|prev| *prev != playlists_now);
+        let rev_changed = {
+            let marks = self.synced_rev.read().await;
+            let mark = marks.get(id).copied();
+            hello.get("rev").and_then(|v| v.as_i64()).map(|r| Some(r) != mark).unwrap_or(false)
+        };
+        let ours = head > device.pushed_seq || lists_changed;
         let came_back = self.returned.lock().await.remove(id);
-        if came_back || device.last_sync_at == 0 || since > AUTO_SYNC_GAP_MS || ((lib_changed || ours) && since > MIN_SYNC_GAP_MS) {
+        if came_back || device.last_sync_at == 0 || since > AUTO_SYNC_GAP_MS || ((lib_changed || rev_changed || ours) && since > MIN_SYNC_GAP_MS) {
             let _ = self.sync(id).await;
         }
     }
@@ -1657,8 +2020,13 @@ impl LinkHub {
         self.syncing.lock().await.remove(id);
         match &result {
             Ok(summary) => {
-                if let Some(lib) = self.live_device(id).await.and_then(|l| l.lib) {
-                    self.synced_lib.write().await.insert(id.to_string(), lib);
+                if let Some(live) = self.live_device(id).await {
+                    if let Some(lib) = live.lib {
+                        self.synced_lib.write().await.insert(id.to_string(), lib);
+                    }
+                    if let Some(rev) = live.rev {
+                        self.synced_rev.write().await.insert(id.to_string(), rev);
+                    }
                 }
                 self.set_status(id, "synced", (!summary.is_empty()).then(|| summary.clone())).await;
                 self.emit("library://changed", Value::Null);
@@ -1670,16 +2038,22 @@ impl LinkHub {
 
     async fn sync_inner(&self, id: &str) -> Result<String, String> {
         let device = self.store.read().await.devices.iter().find(|d| d.id == id).cloned().ok_or("Not paired")?;
-        let live = match self.live_device(id).await {
+        let mut live = match self.live_device(id).await {
             Some(l) => l,
             None => {
                 self.hello(id).await;
                 self.live_device(id).await.ok_or_else(|| format!("{} isn't around", device.name))?
             }
         };
+        if live.rev.is_none() && self.hello(id).await.is_some() {
+            if let Some(refreshed) = self.live_device(id).await {
+                live = refreshed;
+            }
+        }
         self.set_status(id, "syncing", None).await;
         let base = live.base();
         let mut summary = Vec::new();
+        self.sync_profile_from_peer(id, &base, &live.key, live.user.as_deref(), live.avatar.as_deref(), false).await;
 
         if device.mirror_library {
             // push first, so what was liked here is already there when its library comes back
@@ -1687,11 +2061,13 @@ impl LinkHub {
             let first = device.last_sync_at == 0;
             let extra = if first { self.library.all_liked().await } else { Vec::new() };
             let playlists = self.library.own_playlists().await;
+            let list_mark = playlists_mark(&playlists);
             if !entries.is_empty() || !extra.is_empty() || !playlists.is_empty() {
-                let body = snapshot::changes_body(&entries, &songs, &extra, &playlists);
+                let body = snapshot::changes_body(&entries, &songs, &extra, &playlists, device.kind != KIND);
                 let sent = self.signed(&self.client, format!("{}/changes", base), (&live.id, &live.key), Some(&body)).send().await;
                 match sent {
                     Ok(r) if r.status().is_success() => {
+                        self.pushed_lists.write().await.insert(id.to_string(), list_mark);
                         summary.push(format!("sent {} changes", entries.len() + extra.len()));
                     }
                     Ok(r) if r.status().as_u16() == 403 => {}
@@ -1704,7 +2080,7 @@ impl LinkHub {
             let window = if first { 365 } else { 120 };
             let events_since = device.events_mark.max(now_ms() - window * 86_400_000);
             let remote = if device.kind == KIND {
-                let r = self.signed(&self.slow, format!("{}/library.json", base), (&live.id, &live.key), None).send().await.map_err(|e| e.to_string())?;
+                let r = self.signed(&self.client, format!("{}/library.json", base), (&live.id, &live.key), None).timeout(Duration::from_secs(180)).send().await.map_err(|e| e.to_string())?;
                 if r.status().as_u16() == 403 {
                     None
                 } else {
@@ -1712,7 +2088,7 @@ impl LinkHub {
                     Some(snapshot::read_json(&v, id))
                 }
             } else {
-                let r = self.signed(&self.slow, format!("{}/library", base), (&live.id, &live.key), None).send().await.map_err(|e| e.to_string())?;
+                let r = self.signed(&self.client, format!("{}/library", base), (&live.id, &live.key), None).timeout(Duration::from_secs(180)).send().await.map_err(|e| e.to_string())?;
                 if r.status().as_u16() == 403 {
                     None
                 } else if !r.status().is_success() {
@@ -1733,7 +2109,24 @@ impl LinkHub {
                     Some(read)
                 }
             };
-            if let Some(remote) = remote {
+            if let Some(mut remote) = remote {
+                // fetch any phone-local custom playlist cover images over LAN so they stay cached offline too
+                for pl in &mut remote.playlists {
+                    if pl.cover_bytes.is_none() && pl.cover.as_deref().is_some_and(|c| c.starts_with("link-playlist-art:")) {
+                        for ep in [format!("/playlist-cover/{}", pl.id), format!("/cover/playlist/{}", pl.id)] {
+                            if let Ok(resp) = self.signed(&self.client, format!("{}{}", base, ep), (&live.id, &live.key), None).send().await {
+                                if resp.status().is_success() {
+                                    if let Ok(bytes) = resp.bytes().await {
+                                        if !bytes.is_empty() && bytes.len() <= 2 * 1024 * 1024 {
+                                            pl.cover_bytes = Some(bytes.to_vec());
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let (songs, liked, lists) = self.take_library(&device, remote).await;
                 summary.push(format!("{} likes, {} playlists", liked, lists));
                 self.pull_files(id, &base, &live.key, Some(&songs)).await;
@@ -1753,8 +2146,9 @@ impl LinkHub {
     async fn take_library(&self, device: &PairedDevice, mut remote: RemoteLibrary) -> (HashMap<String, SongItem>, usize, usize) {
         // the phone's copies of this computer's own playlists aren't brought back as if they were the phone's
         let echo = format!("pc:{}:", self.id());
-        remote.playlists.retain(|(pid, _, _)| !pid.starts_with(&echo));
-        let newest = remote.events.iter().map(|(_, at)| *at).max().unwrap_or(device.events_mark);
+        remote.playlists.retain(|p| !p.id.starts_with(&echo));
+        // on the clock the device writes its own plays with, so the next read asks only for what came after it
+        let newest = remote.events_mark.unwrap_or(device.events_mark);
         let songs = remote.songs.clone();
         let liked = remote.liked.len();
         let lists = remote.playlists.len();
@@ -1788,6 +2182,84 @@ impl LinkHub {
         };
         if let Some(lowest) = lowest {
             self.library.prune_journal(lowest).await;
+        }
+    }
+
+    // pulls the paired phone's username and profile photo so onboarding and Profiles reflect the phone profile
+    pub async fn sync_profile_from_device(&self, id: &str) -> Result<(), String> {
+        let device = self.store.read().await.devices.iter().find(|d| d.id == id).cloned().ok_or("Not paired")?;
+        if self.live_device(id).await.and_then(|l| l.user).is_none() {
+            self.hello(id).await;
+        }
+        let live = self.live_device(id).await.ok_or_else(|| format!("{} isn't around", device.name))?;
+        self.sync_profile_from_peer(id, &live.base(), &live.key, live.user.as_deref(), live.avatar.as_deref(), true).await;
+        Ok(())
+    }
+
+    async fn sync_profile_from_peer(&self, id: &str, base: &str, key: &str, user: Option<&str>, avatar_stamp: Option<&str>, force: bool) {
+        let mut settings = self.library.get_settings().await;
+        let mut changed = false;
+
+        let stamp = avatar_stamp.map(str::trim).filter(|s| !s.is_empty());
+        let cached_stamp = self.synced_avatars.read().await.get(id).cloned();
+        let has_local_avatar = avatar_file_info(&settings).is_some();
+        let should_fetch_avatar = stamp.is_some_and(|st| force || cached_stamp.as_deref() != Some(st) || !has_local_avatar);
+
+        if should_fetch_avatar {
+            if let Ok(r) = self.signed(&self.client, format!("{}/avatar", base), (id, key), None).send().await {
+                if r.status().is_success() {
+                    if let Ok(bytes) = r.bytes().await {
+                        if !bytes.is_empty() && bytes.len() <= 10 * 1024 * 1024 {
+                            let (_, ext) = avatar_mime_from_bytes(&bytes);
+                            let dest = self.library.data_dir().join(format!("profile-avatar.{ext}"));
+                            if tokio::fs::write(&dest, &bytes).await.is_ok() {
+                                if let Some(st) = stamp {
+                                    self.synced_avatars.write().await.insert(id.to_string(), st.to_string());
+                                }
+                                let dest_str = dest.to_string_lossy().into_owned();
+                                let cur_avatar = pref_get(&settings.prefs, &["profile", "avatarPath"])
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                let can_overwrite_avatar = force
+                                    || cur_avatar.is_empty()
+                                    || !PathBuf::from(&cur_avatar).exists()
+                                    || pref_get(&settings.prefs, &["profile", "avatarSynced"]).and_then(Value::as_bool) == Some(true)
+                                    || PathBuf::from(&cur_avatar)
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .is_some_and(|n| n.starts_with("profile-avatar."));
+                                if can_overwrite_avatar && cur_avatar != dest_str {
+                                    pref_set(&mut settings, &["profile", "avatarPath"], Value::String(dest_str));
+                                    pref_set(&mut settings, &["profile", "avatarSynced"], json!(true));
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(u) = user.map(str::trim).filter(|s| !s.is_empty()) {
+            let cur_name = effective_profile_name(&settings);
+            let synced_from_same = pref_get(&settings.prefs, &["profile", "syncedFrom"]).and_then(Value::as_str) == Some(id);
+            if pref_get(&settings.prefs, &["profile", "phoneName"]).and_then(Value::as_str) != Some(u) {
+                pref_set(&mut settings, &["profile", "phoneName"], Value::String(u.to_string()));
+                changed = true;
+            }
+            if force || cur_name.is_empty() || (synced_from_same && cur_name != u) {
+                settings.profile_name = u.to_string();
+                pref_set(&mut settings, &["profile", "name"], Value::String(u.to_string()));
+                pref_set(&mut settings, &["profile", "syncedFrom"], Value::String(id.to_string()));
+                changed = true;
+            }
+        }
+
+        if changed {
+            let saved = self.library.update_settings(settings).await;
+            self.emit("settings://changed", serde_json::to_value(saved).unwrap_or(Value::Null));
         }
     }
 
@@ -1865,7 +2337,7 @@ impl LinkHub {
         let mut total: Option<u64> = None;
         let mut misses = 0usize;
         loop {
-            let asked = self.stream.get(&url).header("Range", format!("bytes={}-{}", at, at + COPY_PIECE - 1)).timeout(Duration::from_secs(60)).send().await;
+            let asked = self.client.get(&url).header("Range", format!("bytes={}-{}", at, at + COPY_PIECE - 1)).timeout(Duration::from_secs(60)).send().await;
             let before = at;
             match asked {
                 Ok(answer) if answer.status().is_success() => {
@@ -1911,8 +2383,8 @@ impl LinkHub {
         file.flush().await.map_err(|_| "Couldn't save the song. Check there's space on this computer.")?;
         drop(file);
         tokio::fs::rename(&part, &target).await.map_err(|_| "Couldn't save the song. Check there's space on this computer.")?;
-        let folders = self.library.get_settings().await.shared_folders;
-        self.local.rescan(folders).await;
+        let settings = self.library.get_settings().await;
+        self.local.rescan(settings.shared_folders, settings.local_files).await;
         Ok(format!("Copied \u{201c}{}\u{201d} to this computer.", song.title))
     }
 
@@ -1942,7 +2414,7 @@ impl LinkHub {
     }
 
     pub fn stream_client(&self) -> &reqwest::Client {
-        &self.stream
+        &self.client
     }
 
     // steering another device
@@ -2181,7 +2653,7 @@ impl LinkHub {
         let now = now_ms();
         let every = account.every_ms();
         let (auto, phone_id, phone_name) = (account.auto, account.from.clone(), account.phone.clone());
-        let mut cloud = cloud::Cloud { account: &mut account, client: &self.slow };
+        let mut cloud = cloud::Cloud { account: &mut account, client: &self.client };
 
         if auto && now - state.upload_checked_at >= every {
             state.upload_checked_at = now;
@@ -2190,7 +2662,7 @@ impl LinkHub {
             let lists = playlists_mark(&playlists);
             if !entries.is_empty() || lists != state.lists {
                 // only what changed since the last upload, so the phone takes each one once and in order
-                let mut body = snapshot::changes_body(&entries, &songs, &[], &playlists);
+                let mut body = snapshot::changes_body(&entries, &songs, &[], &playlists, true);
                 body["from"] = json!(self.me);
                 body["head"] = json!(head);
                 let name = format!("mochy-computer-{}-{}.json", self.me, chrono::Utc::now().format("%Y%m%d-%H%M%S"));
@@ -2247,9 +2719,25 @@ impl LinkHub {
         let read = tokio::task::spawn_blocking(move || {
             let db = cloud::zip_entry(&zip, "database/library.db").ok_or("the backup has no library in it")?;
             std::fs::write(&temp, db).map_err(|e| e.to_string())?;
-            let out = snapshot::read(&temp, &device_id, events_since).map_err(|e| e.to_string());
+            let mut out = snapshot::read(&temp, &device_id, events_since).map_err(|e| e.to_string())?;
             let _ = std::fs::remove_file(&temp);
-            out
+            // attach any playlist cover images bundled in the phone's backup zip
+            if let Some(entries) = cloud::zip_entries(&zip) {
+                for pl in &mut out.playlists {
+                    if pl.cover_bytes.is_some() {
+                        continue;
+                    }
+                    if let Some((_, bytes)) = entries.iter().find(|(name, data)| {
+                        let lower = name.to_ascii_lowercase();
+                        let is_img = lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png") || lower.ends_with(".webp");
+                        let in_covers = lower.contains("cover") || lower.contains("playlist");
+                        is_img && in_covers && name.contains(&pl.id) && !data.is_empty() && data.len() <= 2 * 1024 * 1024
+                    }) {
+                        pl.cover_bytes = Some(bytes.clone());
+                    }
+                }
+            }
+            Ok::<_, String>(out)
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -2277,13 +2765,15 @@ fn cloud_label_of(state: &CloudState, devices: &[PairedDevice]) -> Option<String
     Some(format!("Keeps in step with {phone} through {kind} while you're apart"))
 }
 
-// a short sum of this computer's playlists, so one renamed or reordered is uploaded even with no likes or plays since
+// a short sum of this computer's playlists, so one renamed, reordered or recoved is uploaded even with no likes or plays since
 fn playlists_mark(playlists: &[(LocalPlaylist, Vec<SongItem>)]) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for (list, songs) in playlists {
         list.id.hash(&mut hasher);
         list.name.hash(&mut hasher);
+        list.cover.hash(&mut hasher);
+        list.description.hash(&mut hasher);
         for song in songs {
             song.id.hash(&mut hasher);
         }
@@ -2295,6 +2785,48 @@ impl Drop for LinkHub {
     fn drop(&mut self) {
         self.mdns.withdraw(PHONE_SERVICE);
         self.mdns.withdraw(PAIR_SERVICE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn lan_ipv4_ranking_excludes_loopback_link_local_and_demotes_cgnat() {
+        assert_eq!(mdns::rank_ipv4(Ipv4Addr::new(127, 0, 0, 1)), None);
+        assert_eq!(mdns::rank_ipv4(Ipv4Addr::new(169, 254, 10, 2)), None);
+        assert_eq!(mdns::rank_ipv4(Ipv4Addr::new(192, 168, 1, 20)).map(|(r, _)| r), Some(0));
+        assert_eq!(mdns::rank_ipv4(Ipv4Addr::new(10, 106, 52, 188)).map(|(r, _)| r), Some(1));
+        assert_eq!(mdns::rank_ipv4(Ipv4Addr::new(100, 74, 68, 119)).map(|(r, _)| r), Some(3));
+    }
+
+    #[test]
+    fn effective_profile_name_prefers_prefs_then_field() {
+        let mut s = AppSettings::default();
+        s.profile_name = "Fallback".into();
+        assert_eq!(effective_profile_name(&s), "Fallback");
+        pref_set(&mut s, &["profile", "name"], json!("Kuldip"));
+        assert_eq!(effective_profile_name(&s), "Kuldip");
+    }
+
+    #[test]
+    fn detects_avatar_mime_and_extension() {
+        assert_eq!(avatar_mime_from_bytes(&[0x89, b'P', b'N', b'G', 0, 0]), ("image/png", "png"));
+        assert_eq!(avatar_mime_from_bytes(b"RIFF1234WEBP...."), ("image/webp", "webp"));
+        assert_eq!(avatar_mime_from_bytes(&[0xFF, 0xD8, 0xFF]), ("image/jpeg", "jpg"));
+    }
+
+    #[test]
+    fn parses_linux_default_gateway_skipping_virtual_ifaces() {
+        let route = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+tailscale0\t00000000\t01000064\t0003\t0\t0\t10\t00000000\t0\t0\t0
+wlo1\t00000000\t0F346A0A\t0003\t0\t0\t600\t00000000\t0\t0\t0
+wlo1\t00346A0A\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
+";
+        assert_eq!(parse_proc_net_route_gateway(route), Some(Ipv4Addr::new(10, 106, 52, 15)));
     }
 }
 

@@ -23,8 +23,9 @@ pub struct LyricsService {
 
 impl LyricsService {
     pub fn new(innertube: Arc<InnerTube>) -> Arc<Self> {
+        let http = LyricsHTTP::with_client(innertube.http.clone());
         Arc::new(Self {
-            http: LyricsHTTP::new(),
+            http,
             innertube,
             cache: RwLock::new(HashMap::new()),
             chosen: RwLock::new(HashMap::new()),
