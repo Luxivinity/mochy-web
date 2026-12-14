@@ -4,6 +4,8 @@
 
 Built using the original Mochy desktop project's Rust backend and `mochy-core`, Mochy Web makes it possible to enjoy music through a browser on desktop, mobile, and other devices.
 
+Make sure to join the [discord server](https://discord.gg/srGtg2DVCP)
+
 > [!NOTE]
 > Mochy Web is an independent web implementation of Mochy Desktop. It is not a separate official product and is not independently endorsed by the original Mochy developers.
 
