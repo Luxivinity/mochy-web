@@ -378,3 +378,66 @@ body.no-blur #rail,body.no-blur #pill,body.no-blur #pane{backdrop-filter:none!im
  .f-tr button{width:42px;height:42px}.f-tr .disc{width:54px;height:54px}
  .f-br{left:auto;right:16px;bottom:8px}
 }
+
+/* Phone: match the Android app. Stacked mini player + floating bottom nav, big left titles, dark rounded cards. */
+@media(max-width:760px),(hover:none) and (pointer:coarse){
+ :root{--m-card:rgba(27,27,29,.94);--m-nav-h:60px;--m-pill-h:58px;--m-gap:8px;--m-edge:10px;--m-bot:env(safe-area-inset-bottom,0px)}
+ /* bottom nav: Home, Search, Library, Settings like the app (DOM order is Home, Library, Search, Settings) */
+ #rail{left:var(--m-edge);right:var(--m-edge);bottom:calc(var(--m-edge) + var(--m-bot));height:var(--m-nav-h);padding:6px;border-radius:30px;background:var(--m-card);border:0;box-shadow:0 10px 30px rgba(0,0,0,.5)}
+ #rail-nav{width:100%;gap:4px}
+ .rb{flex:1;width:auto;height:48px;border-radius:24px;font-size:23px;color:rgba(255,255,255,.62)}
+ .rb.on{background:rgba(255,255,255,.14);color:#fff}
+ #rail-nav .rb:nth-child(1){order:1}#rail-nav .rb:nth-child(2){order:3}#rail-nav .rb:nth-child(3){order:2}#rail-nav .rb:nth-child(4){order:4}
+ /* mini player sits on top of the nav: cover, title/artist, play, next */
+ #pillwrap{top:auto;bottom:calc(var(--m-edge) + var(--m-bot) + var(--m-nav-h) + var(--m-gap));padding:0 var(--m-edge)}
+ #pill{height:var(--m-pill-h);border-radius:28px;padding:6px 8px 6px 7px;gap:0;background:var(--m-card);border:0;box-shadow:0 10px 30px rgba(0,0,0,.5)}
+ #chip{padding:0;gap:11px}#chip:hover{background:none}
+ #chip .cv{width:46px;height:46px;border-radius:12px}
+ #chip .t{font-size:14px;font-weight:700;letter-spacing:-.02em}#chip .a{font-size:12px}
+ #b-prev,#b-shuffle,#b-repeat,#b-queue,#b-lyrics,#pill .sep,#prog{display:none}
+ #pill .tr button{width:44px;height:44px;font-size:20px;color:#fff}
+ #b-play{width:44px;height:44px;font-size:22px}
+ #view{padding-top:calc(28px + env(safe-area-inset-top));padding-bottom:calc(var(--m-edge) + var(--m-bot) + var(--m-nav-h) + var(--m-gap) + var(--m-pill-h) + 28px)}
+ /* titles */
+ h1{font-size:36px;letter-spacing:-.045em;margin:0 0 18px}
+ h2.sh{font-size:21px;margin:28px 0 10px}
+ .hd h1{font-size:32px}.hd{flex-direction:column;align-items:flex-start;gap:16px}.hd .cov{width:min(100%,260px);height:auto;aspect-ratio:1}
+ /* search + chips */
+ .search{max-width:none;height:50px;border:0;border-radius:25px;background:var(--m-card);padding-left:46px}
+ .search:focus{background:#242427}
+ .sbox{max-width:none}.sbox .ic{top:16px}.sugg{max-width:none}
+ .chips{flex-wrap:nowrap;overflow-x:auto;margin-right:-16px;padding-right:16px;scrollbar-width:none}.chips::-webkit-scrollbar{display:none}
+ .chip{flex:none;height:36px;border-radius:18px;background:var(--m-card);font-size:12.5px}
+ .chip.on{background:rgba(255,255,255,.24);color:#fff}
+ .btn{height:44px;border-radius:22px}.btn.g{background:var(--m-card)}
+ /* home hero: full-bleed artwork, text bottom-left */
+ .hero{height:380px;margin:calc(-28px - env(safe-area-inset-top)) -16px 8px;border-radius:0 0 30px 30px}
+ .hero .bg{inset:0;filter:brightness(.8) saturate(1.1);transform:none}
+ .hero .art{display:none}
+ .hero .shade{background:linear-gradient(0deg,rgba(0,0,0,.85),rgba(0,0,0,.05) 65%)}
+ .hero .slide{padding:0 20px 38px}.hero .txt{max-width:100%}
+ .hero h2{font-size:28px}.dots{left:20px;bottom:16px}
+ /* shelves */
+ .card{flex-basis:132px;width:132px;padding:0 3px}.card .t{font-size:13px}
+ .shelf{gap:10px}
+ .tgrid{grid-auto-columns:calc(100vw - 48px)}
+ /* settings: dark rounded cards */
+ .setting-card,.settings-note{background:var(--m-card);border:0;border-radius:26px}
+ .setting-card{padding:6px 18px}
+ .settings-category{background:var(--m-card);border-radius:18px;min-height:36px}
+ .settings-category.on{background:rgba(255,255,255,.24)}
+ .settings-search{background:var(--m-card);border:0;border-radius:25px;height:50px}
+ .settings-header .k{display:none}
+ .menu{background:rgba(35,35,37,.98)}
+ /* full player */
+ .f-top button{background:rgba(255,255,255,.14)}#f-fs{display:none}
+ .f-left{align-items:stretch;padding:72px 24px 96px}
+ .f-cover,.f-info,.f-seek,.f-tr{width:min(100%,max(180px,calc(100dvh - 400px)),440px);align-self:center}
+ .f-cover{border-radius:max(var(--cover-radius),28px)}
+ .f-title{font-size:26px;text-align:left}.f-artist{font-size:16px;text-align:left}
+ .f-tr{justify-content:space-between}
+ .f-tr .disc{background:none;color:#fff;width:72px;height:72px;font-size:42px;margin:0}
+ .f-tr .disc:hover{background:none}
+ .f-tr button{font-size:26px}
+ .f-tr button.on:after{bottom:2px}
+}

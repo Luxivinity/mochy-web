@@ -1,0 +1,46 @@
+# flyctl launch added from .gitignore
+# rust build output, several gigs and rebuilt by cargo
+**/target
+
+# packaged release installers and binaries (.dmg, .exe, etc.)
+**/dist
+
+# yes we use ai
+**/.claude
+**/CLAUDE.md
+**/CLAUDE.local.md
+**/AGENTS.md
+**/GEMINI.md
+**/.gemini
+**/.codex
+**/.cursor
+**/.cursorrules
+**/.windsurf
+**/.windsurfrules
+**/.aider*
+**/.continue
+**/.copilot
+**/.github/copilot-instructions.md
+
+# os junk
+**/.DS_Store
+**/Thumbs.db
+**/desktop.ini
+
+# editors
+**/.vscode
+**/.idea
+**/*.swp
+**/*~
+
+# local env and logs
+**/.env
+**/.env.*
+**/*.log
+
+# extra docs and markdown notes, keep only readme tracked
+**/docs
+**/*.md
+!**/README.md
+fly.toml
+.git
