@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-pub const REPO: &str = "ryukeicii/Mochy-Desktop";
+pub const REPO: &str = "Luxivity/mochy-web";
 
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -91,7 +91,10 @@ pub async fn check(http: &reqwest::Client, current: &str, previews: bool) -> Res
             let version = tag.trim_start_matches(['v', 'V']).to_string();
             let assets: Vec<&Value> = r.get("assets").and_then(Value::as_array).into_iter().flatten().collect();
             let named = |word: &str| assets.iter().copied().find(|a| a.get("name").and_then(Value::as_str).is_some_and(|n| n.contains(word)));
-            let asset = words.iter().find_map(|w| named(w));
+            // shortcut: a windows release with no platform-tagged name falls back to its first .exe or .zip, other systems need the tagged name
+            let asset = words.iter().find_map(|w| named(w)).or_else(|| {
+                assets.iter().copied().find(|a| cfg!(windows) && a.get("name").and_then(Value::as_str).is_some_and(|n| n.ends_with(".exe") || n.ends_with(".zip")))
+            });
             Some(Release {
                 version,
                 notes: r.get("body").and_then(Value::as_str).unwrap_or("").trim().to_string(),
@@ -129,6 +132,11 @@ pub async fn download(http: &reqwest::Client, release: &Release, progress: impl 
         progress((bytes.len() as f32 / total as f32).min(1.0));
     }
     std::fs::write(&file, &bytes).map_err(|_| "Couldn't save the update.".to_string())?;
+    // a release that ships the bare program (Mochy.exe) needs no unpacking
+    let lower = name.to_lowercase();
+    if !(lower.ends_with(".zip") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz")) {
+        return Ok(Prepared { version: release.version.clone(), path: file });
+    }
     let unpacked = dir.join("unpacked");
     std::fs::create_dir_all(&unpacked).map_err(|_| "Couldn't unpack the update.".to_string())?;
     let version = release.version.clone();

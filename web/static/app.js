@@ -801,7 +801,7 @@ function settingsContent(category) {
     case 'local':
       return `<h2>Local music</h2><div class="setting-actions"><button class="btn" data-action="pick-local">${ic('music')} Choose audio files</button><input id="local-files" class="hidden" type="file" accept="audio/*,.flac,.m4a,.mp3,.ogg,.wav" multiple></div>${settingsNote('Local playback', 'Selected files play in this tab only and are not uploaded. The browser does not grant Mochy access to scan folders or keep a persistent local music index.')}`;
     case 'advanced':
-      return `<h2>Advanced</h2><div class="setting-card">${settingControl('advanced.sourceOrder', 'Use my source order', 'Use the order below when selecting lyrics providers.', 'toggle')}</div>${settings.advanced.sourceOrder ? providerList() : settingsNote('Lyrics sources', 'Enable “Use my source order” to choose and reorder the providers used for lyrics.')}${settingsNote('Updates & diagnostics', 'Web app updates are delivered with the server deployment. The desktop auto-updater and native diagnostics are not available in the browser.')}`;
+      return `<h2>Advanced</h2><div class="setting-card">${settingControl('advanced.sourceOrder', 'Use my source order', 'Use the order below when selecting lyrics providers.', 'toggle')}</div>${settings.advanced.sourceOrder ? providerList() : settingsNote('Lyrics sources', 'Enable “Use my source order” to choose and reorder the providers used for lyrics.')}${settingsNote('Updates & diagnostics', 'Mochy checks GitHub for a new release when you open it and asks before installing one. Native diagnostics are not available in the browser.')}`;
     case 'experimental':
       return `<h2>Experimental</h2>${settingsNote('No web experiments available', 'Desktop onboarding and experimental native rendering options are not part of this browser build.')}`;
     default:
@@ -1040,4 +1040,39 @@ async function route() {
 }
 addEventListener('hashchange', route);
 restorePlayerState(); syncToggles(); renderPill(); route();
+
+// ---------- updates ----------
+// asks the server whether GitHub has a newer release; "Later" only hides it until the next page load, so the next visitor is asked again
+async function checkUpdate() {
+  let u; try { u = await (await fetch('/api/update')).json(); } catch { return; }
+  const v = u.latest; if (!v) return;
+  const card = el(`<div class="upd-card" role="dialog" aria-modal="true"></div>`);
+  const scrim = el(`<div class="upd-scrim"></div>`); scrim.appendChild(card); document.body.appendChild(scrim);
+  const show = (title, copy, buttons = '') => { card.innerHTML = `<h2>${esc(title)}</h2><p>${esc(copy)}</p>${buttons}`; };
+  show('Update available', `Mochy ${v.version} is out, you have ${u.current}.`, `${v.notes ? `<pre class="upd-notes">${esc(v.notes)}</pre>` : ''}<div class="upd-acts"><button class="btn g" id="upd-later">Later</button>${v.installable ? '<button class="btn" id="upd-go">Update now</button>' : `<a class="btn" href="${esc(v.page)}" target="_blank" rel="noopener">View release</a>`}</div>`);
+  $('#upd-later').onclick = () => scrim.remove();
+  const go = $('#upd-go'); if (!go) return;
+  go.onclick = async () => {
+    show('Updating…', 'Downloading the new version. Mochy will restart and this page will reload.');
+    try {
+      const r = await fetch('/api/update/apply', { method: 'POST', headers: { 'X-Requested-With': 'mochy' } });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+    } catch (e) { show('Update failed', e.message, '<div class="upd-acts"><button class="btn g" id="upd-later">Close</button></div>'); $('#upd-later').onclick = () => scrim.remove(); return; }
+    // the old server closes and the new one starts, so wait until it answers again
+    let down = false;
+    for (let i = 0; i < 90; i++) {
+      await new Promise((r) => setTimeout(r, 1000));
+      try {
+        const n = await (await fetch('/api/update', { cache: 'no-store' })).json();
+        if (n.current !== u.current || down) {
+          // the new files may sit behind the old ones in the browser cache, so fetch them fresh before reloading
+          await Promise.all(['/', '/app.js', '/style.css', '/icons.js'].map((f) => fetch(f, { cache: 'reload' }).catch(() => {})));
+          return location.reload();
+        }
+      } catch { down = true; }
+    }
+    show('Still updating', 'Mochy is taking longer than usual to restart. Reload this page in a moment.');
+  };
+}
+checkUpdate();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});

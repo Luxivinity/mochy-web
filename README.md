@@ -108,6 +108,17 @@ Caddy automatically handles HTTPS certificate provisioning.
 
 **Security note:** If you expose your instance publicly, configure a strong password.
 
+## 🔄 Auto-Update
+
+When Mochy Web is opened, the server checks the latest [GitHub release](https://github.com/Luxivity/mochy-web/releases). If it is newer than the running version, the page asks the visitor to update. On **Update now** the server downloads the release file, replaces its own program with it (the old one is deleted), restarts, and the page reloads on the new version.
+
+To publish an update:
+
+1. Set `version` in `web/Cargo.toml` to the new number (for example `0.2.0`) and build.
+2. Create a GitHub release tagged `v0.2.0` and attach the build: on Windows `Mochy.exe` (any `.exe` or `.zip` works), on Linux `mochy-web-linux-x64` or `mochy-web-linux-arm64` (the file name must contain `linux-x64` or `linux-arm64`).
+
+If `version` isn't raised to match the release, the new build still thinks it is old and keeps asking. Set `MOCHY_PASSWORD` on a public instance, otherwise any visitor can start an update. In Docker the update lasts until the container is recreated, so redeploy for a permanent one.
+
 ## 📱 Browser Compatibility
 
 Mochy Web is designed to work across modern desktop and mobile browsers.
