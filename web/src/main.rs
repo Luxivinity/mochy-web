@@ -7,7 +7,7 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use base64::Engine;
@@ -20,6 +20,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tower_http::{compression::CompressionLayer, services::ServeDir};
+
+mod update;
 
 #[derive(rust_embed::RustEmbed)]
 #[folder = "static/"]
@@ -44,6 +46,7 @@ struct App {
     lyrics: Arc<LyricsService>,
     // (user, password) when the site is private
     auth: Option<(String, String)>,
+    update: Arc<update::Updates>,
 }
 
 type ApiResult = Result<Json<Value>, (StatusCode, Json<Value>)>;
@@ -64,7 +67,7 @@ async fn main() {
         .ok()
         .filter(|p| !p.is_empty())
         .map(|p| (std::env::var("MOCHY_USER").unwrap_or_else(|_| "mochy".into()), p));
-    let state = App { yt, lyrics, auth };
+    let state = App { yt, lyrics, auth, update: Default::default() };
 
     let api = Router::new()
         .route("/home", get(home))
@@ -78,6 +81,8 @@ async fn main() {
         .route("/next", get(next))
         .route("/lyrics", get(lyrics_handler))
         .route("/img", get(img))
+        .route("/update", get(update::check))
+        .route("/update/apply", post(update::apply))
         .route("/health", get(|| async { "ok" }));
 
     let mut app = Router::new().nest("/api", api).route("/stream/:id", get(stream));
@@ -94,10 +99,23 @@ async fn main() {
     let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
     let addr = format!("{host}:{port}");
-    let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
-    println!("Mochy Web listening on http://{addr}  (Ctrl+C to quit)");
-    // double-clicking the exe opens the player; headless servers (no desktop GUI) or MOCHY_NO_BROWSER=1 skip it
-    if std::env::var("MOCHY_NO_BROWSER").is_err() && host == "127.0.0.1" && has_desktop_gui() {
+    // after an update the old copy is still shutting down, so the new one (started with --wait-instance) retries the port for a while
+    let after_update = std::env::args().any(|a| a == "--wait-instance");
+    let mut tries = if after_update { 40 } else { 1 };
+    let listener = loop {
+        match tokio::net::TcpListener::bind(&addr).await {
+            Ok(l) => break l,
+            Err(_) if tries > 1 => {
+                tries -= 1;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            Err(e) => panic!("bind {addr}: {e}"),
+        }
+    };
+    mochy_core::updater::tidy();
+    println!("Mochy Web {} listening on http://{addr}  (Ctrl+C to quit)", update::CURRENT);
+    // double-clicking the exe opens the player; headless servers (no desktop GUI) or MOCHY_NO_BROWSER=1 skip it, and so does a restart after an update since the open tab reloads itself
+    if !after_update && std::env::var("MOCHY_NO_BROWSER").is_err() && host == "127.0.0.1" && has_desktop_gui() {
         let _ = open::that(format!("http://127.0.0.1:{port}"));
     }
     axum::serve(listener, app)
